@@ -2407,7 +2407,7 @@ def _published_is_text(repo: "Repo", path: str, revs: tuple) -> bool:
     blob = repo.git("cat-file", "blob", spec, raw=True)
     if _has_utf16_bom(blob[:4]):
         return True
-    return "\0" not in blob[:_TEXT_SNIFF_BYTES]
+    return b"\0" not in blob[:_TEXT_SNIFF_BYTES]
 
 
 # Names of text: a NUL in one (a dump, a string in a source) does not make it a binary nobody reads.
