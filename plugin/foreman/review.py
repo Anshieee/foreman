@@ -25,7 +25,8 @@ file it names, or it is dropped and counted as unverified. The final verdict is
 The last review of each repository and target is stored in the plugin data directory, under
 ``reviews/<owner>__<repo>__pr<N>.json``, ``…__branch-<name>-<hash>.json`` or ``…__worktree-<name>-<hash>.json``
 (see ``review_path``). It is a record for
-other commands to show; nothing reads it to grant, merge or unblock anything. Its schema (``schema: 1``)::
+other commands to show; nothing reads it to grant, merge or unblock anything. A merge shows the stored review of its exact
+diff (``on_file``) and never makes one: docs/decisions/0020.md. Its schema (``schema: 1``)::
 
     {"schema": 1, "repo": "<local root>", "slug": "<owner>/<repo>",
      "target": {"kind": "pr" | "branch" | "worktree", "ref": "<pr number or branch>", "title": "...",
@@ -47,16 +48,21 @@ other commands to show; nothing reads it to grant, merge or unblock anything. It
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import contextvars
 import hashlib
+import inspect
 import json
 import logging
 import os
 import re
 import secrets
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from . import detector, grants
 from .detector import _DIFF_OPTS, GitError, Repo
@@ -68,7 +74,7 @@ SCHEMA_VERSION = 1
 REVIEWS_DIR = "reviews"
 GIT_BUDGET_SECONDS = 60.0
 GH_TIMEOUT_SECONDS = 30
-LLM_TIMEOUT_SECONDS = 180.0           # one try, when the person set no time (``llm_seconds``)
+LLM_TIMEOUT_SECONDS = 180.0           # all the tries, when the person set no time (``llm_seconds``)
 LLM_TIMEOUT_RANGE = (30.0, 1800.0)
 LLM_MAX_TOKENS = 4096
 MAX_TOTAL_CHARS = 120_000   # about 30k tokens of diff, whatever the model
@@ -546,7 +552,7 @@ def register_task(ctx: Any) -> bool:
                                      and (not provider or provider.lower() == main_provider))
         defaults = {"provider": provider, "model": model} if independent else None
         register(TASK, display_name=TASK_TITLE,
-                 description="The second model that reviews each change's diff before you merge it (Foreman). By "
+                 description="The second model that reviews a change's diff when you ask for it (Foreman). By "
                              "default your first fallback model.",
                  defaults=defaults)
         _TASK_REGISTERED, _TASK_DEFAULTS = True, dict(defaults or {})
@@ -572,8 +578,9 @@ def task_route(cfg: dict) -> tuple:
 
 
 def llm_seconds(cfg: dict) -> float:
-    """How long one try of the reviewer may take: Foreman's ``review_minutes``, else ``auxiliary.foreman_review.timeout``,
-    where Hermes's own warning sends the person (Hermes lets the caller's limit win over it, so Foreman has to read it)."""
+    """How long a review may take, all its tries together: Foreman's ``review_minutes``, else
+    ``auxiliary.foreman_review.timeout``, where Hermes's own warning sends the person (Hermes lets the caller's limit win over
+    it, so Foreman has to read it)."""
     from . import pipeline
     if pipeline.review_minutes():
         return 60.0 * pipeline.review_minutes()
@@ -823,31 +830,81 @@ def _is_transient(e: BaseException) -> bool:
     return bool(_TRANSIENT.search("%s %s" % (type(e).__name__, e)))
 
 
-def call_model(ctx: Any, choice: Choice, instructions: str, inputs: list) -> tuple:
-    """(result, None) or (None, reason). One retry on the host's model when Hermes refuses the override (the
-    refusal comes before any provider call, so nothing is spent twice); up to two more tries, with a pause, when the
-    provider is overloaded or rate-limited."""
-    result, error = _call_model_once(ctx, choice, instructions, inputs)
+class OutOfTime(Exception):
+    """The reviewer's time is over and there is no answer."""
+
+
+def _in_time(ctx: Any, call: Any, kwargs: dict, left: float) -> Any:
+    """``call(**kwargs)``, waited for ``left`` seconds at most. Hermes takes a limit for each try and tries again by itself,
+    then with its fallback model, so its limit is not the end of it: this is. A call that can be cancelled is: in Hermes's own
+    process that closes the connection and nothing else is asked. One that cannot, or a plugin host's, may go on at the provider
+    (docs/decisions/0020.md). A harness's own session is ended by its adapter, at the same time."""
+    if callable(getattr(ctx, "foreman_finish_review", None)):
+        return call(**kwargs)
+    ended, box, running = threading.Event(), [], {}
+
+    async def cancellable() -> Any:
+        running["loop"], running["task"] = asyncio.get_running_loop(), asyncio.current_task()
+        return await call(**kwargs)
+
+    def work() -> None:
+        try:
+            box.append((asyncio.run(cancellable()) if inspect.iscoroutinefunction(call) else call(**kwargs), None))
+        except asyncio.CancelledError:  # not a plain Exception. Ours comes once nobody waits for this any more
+            box.append((None, RuntimeError("the call to the reviewer was cancelled")))
+        except BaseException as e:  # noqa: BLE001 — raised below, where it is waited for
+            box.append((None, e))
+        ended.set()
+    threading.Thread(target=contextvars.copy_context().run, args=(work,), name="foreman-reviewer", daemon=True).start()
+    if not ended.wait(left):
+        try:
+            running["loop"].call_soon_threadsafe(running["task"].cancel)
+        except (KeyError, RuntimeError):  # not that kind of call, or it ended this very moment
+            pass
+        raise OutOfTime()
+    result, error = box[0]
+    if error is not None:
+        raise error
+    return result
+
+
+def call_model(ctx: Any, choice: Choice, instructions: str, inputs: list, seconds: Optional[float] = None) -> tuple:
+    """(result, None) or (None, reason), in ``seconds`` at most, all the tries together. One retry on the host's model when
+    Hermes refuses the override (the refusal comes before any provider call, so nothing is spent twice); up to two more
+    tries, with a pause, when the provider is overloaded or rate-limited."""
+    seconds = llm_seconds(hermes_config()) if seconds is None else seconds
+    end, tries = time.monotonic() + seconds, 1
+    result, error = _call_model_once(ctx, choice, instructions, inputs, seconds, end)
     for wait in TRANSIENT_WAITS:
-        if result is not None or not choice.transient:
+        if result is not None or not choice.transient or end - time.monotonic() <= wait:
             break
         logger.info("foreman: the reviewer model is busy; trying again in %.0f s", wait)
         _sleep(wait)
-        result, error = _call_model_once(ctx, choice, instructions, inputs)
+        tries += 1
+        result, error = _call_model_once(ctx, choice, instructions, inputs, max(1.0, end - time.monotonic()), end)
     if result is None and choice.transient:
-        error = ("the reviewer model is overloaded or rate-limited (tried %d times): %s. This is the provider, not "
-                 "the change; run `/foreman review --fresh` in a minute" % (len(TRANSIENT_WAITS) + 1, error))
+        error = ("the reviewer model is overloaded or rate-limited (tried %s): %s. This is the provider, not "
+                 "the change; run `/foreman review --fresh` in a minute" % ("once" if tries == 1 else "%d times" % tries, error))
     return result, error
 
 
-def _call_model_once(ctx: Any, choice: Choice, instructions: str, inputs: list) -> tuple:
+def _ran_out(seconds: float) -> str:
+    minutes = round(seconds / 60, 1)
+    return ("the reviewer ran out of time: it did not answer in %s, the limit for all its tries together "
+            "(`review_minutes`)" % ("1 minute" if minutes == 1 else "%g minutes" % minutes))
+
+
+def _call_model_once(ctx: Any, choice: Choice, instructions: str, inputs: list, seconds: float, end: float) -> tuple:
     choice.transient = False
     llm = _llm(ctx)
     if llm is None:
         return None, NO_MODEL_ACCESS
     kwargs = dict(instructions=instructions, input=inputs, json_schema=REVIEW_SCHEMA, schema_name="foreman.review",
                   system_prompt=SYSTEM_PROMPT, temperature=0.0, max_tokens=LLM_MAX_TOKENS,
-                  timeout=llm_seconds(hermes_config()), purpose="foreman.review")
+                  timeout=seconds, purpose="foreman.review")
+    whole = llm_seconds(hermes_config())
+    ask = getattr(llm, "acomplete_structured", None)
+    ask = ask if inspect.iscoroutinefunction(ask) else llm.complete_structured
     for attempt in (0, 1):
         call = dict(kwargs)
         if choice.model:
@@ -857,10 +914,12 @@ def _call_model_once(ctx: Any, choice: Choice, instructions: str, inputs: list) 
         if choice.task:
             call["task"] = choice.task
         try:
-            result = llm.complete_structured(**call)
+            result = _in_time(ctx, ask, call, max(0.0, end - time.monotonic()))
             if result is None:  # no answer and no error: nothing was reviewed
                 return None, "the reviewer model returned no answer"
             return result, None
+        except OutOfTime:
+            return None, _ran_out(whole)
         except Exception as e:  # noqa: BLE001 — every failure becomes "could not run", never a pass
             if attempt == 0 and choice.task and _is_trust_error(e):  # a Hermes that does not route plugin tasks
                 choice.notes.append("Hermes refused Foreman's auxiliary task (%s); using the host's model."
@@ -873,6 +932,8 @@ def _call_model_once(ctx: Any, choice: Choice, instructions: str, inputs: list) 
                 choice.provider, choice.model, choice.source = None, None, "default"
                 continue
             logger.info("foreman: review model call failed", exc_info=True)
+            if time.monotonic() >= end:
+                return None, "%s: %s" % (_ran_out(whole), _short(str(e)) or type(e).__name__)
             choice.transient = _is_transient(e)
             return None, "%s: %s" % (type(e).__name__, _short(str(e)) or "no detail")
     return None, "the model call was refused"
@@ -1085,36 +1146,166 @@ def save(record: dict) -> Optional[str]:
     path = review_path(record["slug"], t["kind"], t["ref"], record.get("repo", ""))
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=".review-", dir=os.path.dirname(path))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(record, fh, indent=1, sort_keys=True)
-            os.replace(tmp, path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        _write_json(path, record)
     except OSError:
         logger.warning("foreman: cannot store the review", exc_info=True)
         return None
     return path
 
 
-def load(slug: str, kind: str, ref: str, root: str = "", head: Optional[str] = None) -> Optional[dict]:
-    """The last stored review for that repository and target, or None; with ``head``, only a review of exactly that
-    commit."""
-    try:
-        with open(review_path(slug, kind, ref, root), "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
-        return None
+class Unreadable(Exception):
+    """A stored review that is there and cannot be read: whether it blocks is not known."""
+
+
+def _stored_at(path: str) -> Optional[dict]:
+    """The record in ``path``; None only when there is no file."""
+    for wait in (0.02, 0.1, None):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            break
+        except FileNotFoundError:
+            return None
+        except (ValueError, RecursionError):
+            raise Unreadable("a stored review is damaged")
+        except OSError as e:  # Windows refuses it while another process replaces it
+            if wait is None:
+                raise Unreadable("a stored review cannot be read: %s" % (e.strerror or type(e).__name__))
+            time.sleep(wait)
     if not (isinstance(data, dict) and data.get("schema") == SCHEMA_VERSION):
-        return None
-    if head is not None and data.get("head") != head:
-        return None
+        raise Unreadable("a stored review has another version's form")
     return data
+
+
+def load(slug: str, kind: str, ref: str, root: str = "", head: Optional[str] = None, strict: bool = False) -> Optional[dict]:
+    """The last stored review for that repository and target, or None; with ``head``, only a review of exactly that
+    commit. ``strict``: one that cannot be read raises ``Unreadable`` instead of being none."""
+    try:
+        data = _stored_at(review_path(slug, kind, ref, root))
+    except Unreadable:
+        if strict:
+            raise
+        return None
+    return None if data is None or (head is not None and data.get("head") != head) else data
+
+
+# ─── Blocks: one file per diff, commit and reviewer, until that reviewer takes it back ─
+
+BLOCKS_DIR = "blocks"
+
+
+def _who(reviewer: str, ran: str) -> str:
+    """Who answered: the reviewer asked for and the model that did (Hermes may use another for it)."""
+    return hashlib.sha256(("%s\0%s" % (reviewer, _model_key(ran))).encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _blocks_dir() -> str:
+    return os.path.join(grants.store_dir(), REVIEWS_DIR, BLOCKS_DIR)
+
+
+def commit_of(record: dict) -> str:
+    """The commit a review was of, with its repository and the base it goes into, without which one head is two changes; ""
+    when they do not name what was read: with no known base, or the current branch, which goes with its uncommitted changes."""
+    head, slug, target = record.get("head"), record.get("slug"), record.get("target") or {}
+    kind, base = target.get("kind"), str(target.get("base") or "")
+    if kind == "branch":  # the clone's name of it: ``origin/release/2``, or a local ``main``. A pull request's is GitHub's
+        base = base.partition("/")[2] or base
+    return "%s@%s>%s" % (slug.lower(), head, base) if head and slug and base and kind in ("pr", "branch") else ""
+
+
+def _block_name(sha: str, commit: str, who: str) -> str:
+    return "%s-%s-%s.json" % (sha[:40], hashlib.sha256(commit.encode("utf-8", "replace")).hexdigest()[:16] if commit else "none", who)
+
+
+def _block_files(sha: str, commit: str) -> list:
+    """(path, who) of the blocks of this change: of this very diff, or of this commit however its diff was written (GitHub's
+    text and the local git's differ, and so do two settings of git). A pull request that goes into another base is another
+    change, with another diff; the block it had waits for it under the base it had."""
+    names = [n[:-5].split("-") for n in os.listdir(_blocks_dir()) if n.endswith(".json") and n.count("-") == 2]
+    diff, at, _who_ = _block_name(sha, commit, "")[:-5].split("-")
+    return [(os.path.join(_blocks_dir(), "-".join(n) + ".json"), n[2]) for n in names if n[0] == diff or (commit and n[1] == at)]
+
+
+def _settle_block(record: dict) -> None:
+    """After an answer: its block is kept for that diff and that commit; or, when the same reviewer blocked the change before
+    and does not any more, taken away."""
+    sha, commit = record["diff_sha"], commit_of(record)
+    try:
+        if blocking(record):
+            os.makedirs(_blocks_dir(), exist_ok=True)
+            _write_json(os.path.join(_blocks_dir(), _block_name(sha, commit, record["who"])), record)
+            return
+        gone = []
+        for path, who in _block_files(sha, commit) if os.path.isdir(_blocks_dir()) else []:
+            if who == record["who"]:
+                try:
+                    gone.append(identity(_stored_at(path) or {}))
+                except Unreadable:
+                    pass
+                os.unlink(path)
+        if gone:
+            _forget(gone)
+    except OSError:  # kept, it goes on blocking; not kept, the cache and the target's last review still have it
+        logger.warning("foreman: cannot update the reviewer's block", exc_info=True)
+
+
+def _forget(taken_back: list) -> None:
+    """The copies of the reviews that were taken back, in the cache and as a target's last one: under the diff's other text,
+    or for the commit's other target, they would block again."""
+    folder = os.path.join(grants.store_dir(), REVIEWS_DIR)
+    for where in (folder, os.path.join(folder, CACHE_DIR)):
+        for name in os.listdir(where) if os.path.isdir(where) else []:
+            path = os.path.join(where, name)
+            try:
+                record = _stored_at(path) if name.endswith(".json") else None
+            except Unreadable:
+                continue
+            if record and identity(record) in taken_back:
+                os.unlink(path)
+
+
+def blocks_of(sha: str, commit: str = "") -> list:
+    """The reviews that block the change with this ``diff_sha`` or this ``commit`` (``commit_of``), the oldest first; of each
+    reviewer, the newest. Raises ``Unreadable``."""
+    try:
+        files = _block_files(sha, commit)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise Unreadable("the stored reviews cannot be read: %s" % (e.strerror or type(e).__name__))
+    found = [(who, r) for who, r in ((who, _stored_at(path)) for path, who in files) if r and blocking(r) and _same_change(r, sha, commit)]
+    newest = dict(sorted(found, key=lambda one: str(one[1].get("time") or "")))
+    return sorted(newest.values(), key=lambda r: str(r.get("time") or ""))
+
+
+def held_by_pr(root: str, v: dict) -> list:
+    """``blocks_of`` for a pull request's verdict (``board.pr_verdict``)."""
+    from .board import pr_diff
+    slug = v.get("name") or slug_of(Repo(root, budget=10))
+    return blocks_of(diff_sha(pr_diff(root, v)), commit_of({"slug": slug, "head": v.get("head_oid"), "target": {"kind": "pr", "base": v.get("base")}}))
+
+
+def _same_change(record: dict, sha: str, commit: str) -> bool:
+    return record.get("diff_sha") == sha or bool(commit) and commit_of(record) == commit
+
+
+def identity(record: dict) -> list:
+    """What tells one review from another."""
+    return [record.get("run") or "", record.get("time") or "", record.get("cache_key") or ""]
+
+
+def _write_json(path: str, record: dict) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=".review-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(record, fh, indent=1, sort_keys=True)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # ─── Review cache: one model call per exact diff and reviewer ───────────────
@@ -1217,59 +1408,171 @@ def run_review(args: str = "", keys: tuple = (), platform: Optional[str] = None,
         target = pr_target(root, ref, pr_view) if kind == "pr" else local_target(root, ref, keys, platform)
     except GitError as e:
         return {"verdict": "ERROR", "message": str(e)}
-    b = bounded(target.diff, target.omitted)
-    cfg = hermes_config()
-    choice = choose_model(ctx, cfg)
-    chosen_with = list(choice.notes)  # why this reviewer: said of today's choice, also with a stored review
-    key = cache_key(target.diff, reviewer_key(choice, cfg))
-    deterministic = {"blocked": target.det_blocked, "findings": target.deterministic, "note": target.det_note,
-                     "verdict": target.det_verdict, "errors": target.det_errors}
-    stored = cache_load(key)
-    failures = failed_tries(stored, cfg)
-    if stored and not fresh and (not stored.get("error") or failures >= MAX_AUTO_TRIES):
+    q = ask_about(root, target, ctx)
+    stored = cache_load(q.key)
+    if stored and not fresh and (not stored.get("error") or failed_tries(stored, q.cfg) >= MAX_AUTO_TRIES):
         # The same diff by the same reviewer: the stored result, never a new model call. A failed call is retried
         # automatically once; after that only a person's --fresh runs it again.
-        stored = dict(stored, deterministic=deterministic, cached=True)  # the detector's part is always current
-        # What was left out is not in the diff, so the coverage is always today's: a binary file added since the
-        # stored review was reviewed by nobody, and one removed since is missing from nothing.
-        stored["coverage"] = b.to_dict()
-        stored["verdict"] = _final_verdict(stored, target.det_blocked, b.complete)
-        if "choice_notes" in stored:
-            stored["model_notes"] = chosen_with + [n for n in stored.get("model_notes") or [] if n not in stored["choice_notes"]]
-            stored["choice_notes"] = chosen_with
-        stored.pop("saved", None)
-        # the same diff at a new head (GitHub's "Update branch", a rebase): the review covers it as it is
-        moved = bool(target.head and stored.get("head") != target.head
-                     and stored.get("diff_sha") == diff_sha(target.diff))
-        was = (stored.get("repo"), stored.get("slug"), (stored.get("target") or {}).get("kind"),
-               str((stored.get("target") or {}).get("ref")))
-        # the same diff may have been reviewed under another target (a branch, then its pull request)
-        stored.update(repo=root, slug=target.slug, head=target.head or stored.get("head"),
-                      target=_target_of(target))
-        _one_line_each(stored)  # a record stored by a version that kept a finding's line breaks
-        if moved:
-            _save_both(dict(stored, cached=False), key)
-        elif was != (root, target.slug, target.kind, str(target.ref)):
-            # stored as this target's last review too, so what reads it by target (`/foreman reject N`) finds it
-            save(dict(stored, cached=False))
-        _finish(ctx, stored)
-        return stored
-    record = {"schema": SCHEMA_VERSION, "repo": root, "slug": target.slug,
-              "target": _target_of(target),
-              "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(CLOCK())),
-              "head": target.head, "diff_sha": diff_sha(target.diff), "cache_key": key,
-              "deterministic": deterministic,
-              "findings": [], "dropped_unverified": 0, "coverage": b.to_dict(), "error": None,
-              "model": None, "model_notes": [], "summary": "", "cached": False}
-    if not b.files:
-        record["error"] = "nothing to review" if not b.total else "nothing reviewable: " + b.note()
-        record["verdict"] = _final_verdict(record, target.det_blocked, b.complete)
-        record["saved"] = save(record)
-        return record
+        return _from_store(ctx, q, stored)
+    record = _blank(q)
+    if not q.b.files:
+        return _nothing_in_it(q, record)
     if not allow_model:
-        record["verdict"] = NOT_REVIEWED
-        record["error"] = "no stored review of this exact diff"
         return record  # never stored: it is not a review
+    with _one_at_a_time(q.key, llm_seconds(q.cfg)) as alone:
+        done = None if alone else cache_load(q.key)
+        # The same diff, asked for twice at once (two chats, a button and a command): one call, one answer for both.
+        return _from_store(ctx, q, done) if done else _ask_the_model(ctx, q, record, failed_tries(stored, q.cfg))
+
+
+@dataclass
+class Asked:
+    """A change to review, and who would review it now."""
+    root: str
+    target: Target
+    b: Bounded
+    cfg: dict
+    choice: Choice
+    chosen_with: list       # why this reviewer: said of today's choice, also with a stored review
+    key: str
+    deterministic: dict
+
+
+def ask_about(root: str, target: Target, ctx: Any = None) -> Asked:
+    cfg = hermes_config()
+    choice = choose_model(ctx if ctx is not None else _CTX, cfg)
+    return Asked(root, target, bounded(target.diff, target.omitted), cfg, choice, list(choice.notes),
+                 cache_key(target.diff, reviewer_key(choice, cfg)),
+                 {"blocked": target.det_blocked, "findings": target.deterministic, "note": target.det_note,
+                  "verdict": target.det_verdict, "errors": target.det_errors})
+
+
+def _blank(q: Asked) -> dict:
+    """The record of a change with no review of this exact diff."""
+    return {"schema": SCHEMA_VERSION, "repo": q.root, "slug": q.target.slug, "target": _target_of(q.target),
+            "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(CLOCK())),
+            "head": q.target.head, "diff_sha": diff_sha(q.target.diff), "cache_key": q.key,
+            "deterministic": q.deterministic, "findings": [], "dropped_unverified": 0, "coverage": q.b.to_dict(),
+            "error": "no stored review of this exact diff", "verdict": NOT_REVIEWED,
+            "model": None, "model_notes": [], "summary": "", "cached": False}
+
+
+def _nothing_in_it(q: Asked, record: dict) -> dict:
+    record["error"] = "nothing to review" if not q.b.total else "nothing reviewable: " + q.b.note()
+    record["verdict"] = _final_verdict(record, q.target.det_blocked, q.b.complete)
+    record["saved"] = save(record)
+    return record
+
+
+def _from_store(ctx: Any, q: Asked, stored: dict) -> dict:
+    """A stored review of this diff, as it holds for this target now."""
+    target = q.target
+    stored = dict(stored, deterministic=q.deterministic, cached=True)  # the detector's part is always current
+    # What was left out is not in the diff, so the coverage is always today's: a binary file added since the
+    # stored review was reviewed by nobody, and one removed since is missing from nothing.
+    stored["coverage"] = q.b.to_dict()
+    stored["verdict"] = _final_verdict(stored, target.det_blocked, q.b.complete)
+    if "choice_notes" in stored:
+        stored["model_notes"] = q.chosen_with + [n for n in stored.get("model_notes") or [] if n not in stored["choice_notes"]]
+        stored["choice_notes"] = q.chosen_with
+    stored.pop("saved", None)
+    # the same diff at a new head (GitHub's "Update branch", a rebase): the review covers it as it is
+    moved = bool(target.head and stored.get("head") != target.head
+                 and stored.get("diff_sha") == diff_sha(target.diff))
+    was = (stored.get("repo"), stored.get("slug"), (stored.get("target") or {}).get("kind"),
+           str((stored.get("target") or {}).get("ref")))
+    # the same diff may have been reviewed under another target (a branch, then its pull request)
+    stored.update(repo=q.root, slug=target.slug, head=target.head or stored.get("head"),
+                  target=_target_of(target))
+    _one_line_each(stored)  # a record stored by a version that kept a finding's line breaks
+    if moved:
+        _save_both(dict(stored, cached=False), q.key)
+    elif was != (q.root, target.slug, target.kind, str(target.ref)):
+        # stored as this target's last review too, so what reads it by target (`/foreman reject N`) finds it
+        save(dict(stored, cached=False))
+    _finish(ctx, stored)
+    return stored
+
+
+def blocking(record: dict) -> list:
+    """The verified findings of a review that block."""
+    return [f for f in record.get("findings") or [] if isinstance(f, dict) and f.get("severity") == "BLOCKING"]
+
+
+def on_file(q: Asked, ctx: Any = None, others: Callable[[], Optional[dict]] = lambda: None) -> dict:
+    """The review a merge goes by: the stored one of this exact diff by today's reviewer, else a record with the verdict
+    NOT REVIEWED. It only reads: no model is called from here. ``held``: the reviews that block this change, whoever made them:
+    this diff at whatever commit or target, or this commit however its diff is written; another reviewer's pass takes none away (``by_another`` says it). ``unread``: why some of the
+    store could not be read; then what is not here is not known. ``others``: the last stored review of this commit, whoever
+    made it, for the blocks of a version that kept them only there."""
+    ctx = ctx if ctx is not None else _CTX
+    stored = other = None
+    held, unread, sha = [], "", diff_sha(q.target.diff)
+    commit = commit_of(_blank(q))
+    try:
+        stored = cache_load(q.key, strict=True)
+    except Unreadable as e:
+        unread = str(e)
+    record = _from_store(ctx, q, stored) if stored else _blank(q) if q.b.files else _nothing_in_it(q, _blank(q))
+    try:
+        held = blocks_of(sha, commit)
+    except Unreadable as e:
+        unread = str(e)
+    try:
+        other = others()
+        if other and (other.get("error") or identity(other) == identity(record) or other.get("diff_sha") != sha
+                      and not (blocking(other) and _same_change(other, sha, commit))):  # a pass counts for the diff it read
+            other = None
+        if other and blocking(other):  # unless its own reviewer answered since, under another target
+            since = cache_load(other.get("cache_key") or "", strict=True)
+            if since and not since.get("error") and not blocking(since):
+                other = None
+    except Unreadable as e:
+        unread, other = str(e), None
+    for one in (record, other):
+        if one and not one.get("error") and blocking(one) and identity(one) not in [identity(h) for h in held] \
+                and not (one.get("who") and one["who"] in [h.get("who") for h in held]):  # that reviewer's newest is there
+            held.append(one)
+    for one in held + ([other] if other else []):
+        _one_line_each(one)
+    if other and not blocking(other):
+        record["by_another"] = _said_by(other)
+    return dict(record, held=held, unread=unread)
+
+
+def _said_by(record: dict) -> str:
+    m = record.get("model") or {}
+    name, ran = reviewer_of(m), str(m.get("ran") or "")
+    return "%s%s: %s" % (_one_line(name), " (%s)" % _one_line(ran) if ran and ran not in name else "", _one_line(record.get("verdict")))
+
+
+_asking: dict = {}  # the key of a review under way -> the event of its end
+_asking_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def _one_at_a_time(key: str, seconds: float) -> Iterator[bool]:
+    """True for the first who asks for this diff's review; the others wait for its end, and get False."""
+    with _asking_lock:
+        ended = _asking.get(key)
+        alone = ended is None
+        if alone:
+            ended = _asking[key] = threading.Event()
+    if not alone:
+        ended.wait(seconds + 30)
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        with _asking_lock:
+            del _asking[key]
+        ended.set()
+
+
+def _ask_the_model(ctx: Any, q: Asked, record: dict, failures: int) -> dict:
+    target, b, cfg, choice, chosen_with, key = q.target, q.b, q.cfg, q.choice, q.chosen_with, q.key
+    record["error"] = None
     instructions, inputs, _token = build_input(target.title, target.deterministic, b)
     result, error = call_model(ctx, choice, instructions, inputs)
     parsed = None
@@ -1302,20 +1605,46 @@ def run_review(args: str = "", keys: tuple = (), platform: Optional[str] = None,
     # The key of the reviewer that really ran (Hermes may have refused the override); the requested key points to
     # the same record, which names the model that ran, so asking again does not call the model again.
     actual = cache_key(target.diff, reviewer_key(choice, cfg))
-    record["cache_key"] = actual
+    record["cache_key"], record["run"] = actual, secrets.token_hex(8)
     if error:
         record["error"] = error
         record["failures"], record["limit"] = failures + 1, llm_seconds(cfg)
         record["verdict"] = _final_verdict(record, target.det_blocked, b.complete)
         _finish(ctx, record)
-        record["saved"] = _save_both(record, key)
-        return record
+        return _save_failure(record, key)
+    record["who"] = _who(reviewer_key(choice, cfg), ran)
     kept, dropped = verify(parsed.get("findings", []), b.files)
     record.update(findings=kept, dropped_unverified=dropped, summary=_short(_one_line(parsed.get("summary", "")), 600),
                   model_verdict=str(parsed.get("verdict", ""))[:20])
     record["verdict"] = _final_verdict(record, target.det_blocked, b.complete)
     _finish(ctx, record)
+    _settle_block(record)
     record["saved"] = _save_both(record, key)
+    return record
+
+
+def _save_failure(record: dict, requested_key: str) -> dict:
+    """A review that could not run never takes the place of an answer about the same diff: that one is kept, with why the
+    last try failed (``last_failure``), and ``stands`` gives it back beside the failure."""
+    failed = {"error": record["error"], "time": record["time"]}
+    t, stands = record["target"], None
+    for k in dict.fromkeys((requested_key, record["cache_key"])):
+        had = cache_load(k)
+        if had and not had.get("error"):
+            stands = stands or had
+            cache_save(k, dict(had, last_failure=failed))
+        else:
+            cache_save(k, record)
+    last = load(record["slug"], t["kind"], t["ref"], record["repo"])
+    if last and not last.get("error") and (last.get("diff_sha") == record["diff_sha"]
+                                           or blocking(last) and _same_change(last, "", commit_of(record))):
+        stands = stands or last
+        record["saved"] = save(dict(last, last_failure=failed))
+    else:
+        record["saved"] = save(record)
+    if stands:
+        record["stands"] = dict(stands, repo=record["repo"], slug=record["slug"], head=record["head"], target=t,
+                                deterministic=record["deterministic"])
     return record
 
 
@@ -1364,15 +1693,15 @@ def _cache_path(key: str) -> str:
     return os.path.join(grants.store_dir(), REVIEWS_DIR, CACHE_DIR, "%s.json" % _safe(key)[:64])
 
 
-def cache_load(key: str) -> Optional[dict]:
+def cache_load(key: str, strict: bool = False) -> Optional[dict]:
+    """``strict``: as in ``load``."""
     try:
-        with open(_cache_path(key), "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
+        data = _stored_at(_cache_path(key))
+    except Unreadable:
+        if strict:
+            raise
         return None
-    if not isinstance(data, dict) or data.get("schema") != SCHEMA_VERSION:
-        return None
-    if not (data.get("error") or data.get("findings") or data.get("dropped_unverified")) \
+    if data is None or not (data.get("error") or data.get("findings") or data.get("dropped_unverified")) \
             and _model_verdict(data.get("model_verdict")) not in VERDICTS:
         return None  # up to 0.2.1 an answer that was not a review was stored as one that found nothing
     return data
@@ -1382,17 +1711,7 @@ def cache_save(key: str, record: dict) -> None:
     path = _cache_path(key)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=".cache-", dir=os.path.dirname(path))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump({k: v for k, v in record.items() if k != "saved"}, fh, indent=1, sort_keys=True)
-            os.replace(tmp, path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        _write_json(path, {k: v for k, v in record.items() if k != "saved"})
         entries = sorted(os.scandir(os.path.dirname(path)), key=lambda e: e.stat().st_mtime)
         for e in [e for e in entries if e.name.endswith(".json")][:-MAX_CACHE_FILES]:
             os.unlink(e.path)
@@ -1405,6 +1724,12 @@ def cache_save(key: str, record: dict) -> None:
 TEXT_PLATFORMS = {"", "cli", "local", "tui"}  # where a reply stays text: a file path in it is not sent as a file
 
 
+def last_failure(record: dict) -> str:
+    """That the last try after this answer failed, and why; or ""."""
+    failed = record.get("last_failure")
+    return "the last try could not run: %s" % _short(str(failed.get("error") or "?"), 160).rstrip(".") if isinstance(failed, dict) else ""
+
+
 def format_review(r: dict, platform: Optional[str] = None) -> str:
     show_path = (platform or "").lower() in TEXT_PLATFORMS
     if r.get("verdict") in ("NO_REPOSITORY", "ERROR"):
@@ -1414,6 +1739,12 @@ def format_review(r: dict, platform: Optional[str] = None) -> str:
     if r.get("cached"):
         lines.append("Same diff as the review of %s: this is the stored result; the model was not called again "
                      "(`/foreman review --fresh` runs it again)." % (r.get("time") or "earlier"))
+    if r.get("last_failure"):
+        lines.append("It still holds; %s." % last_failure(r))
+    if r.get("stands"):
+        lines.append("The stored review of this diff still holds: %s (%s)." % (_said_by(r["stands"]), r["stands"].get("time") or "earlier"))
+    lines += ["A block of this change still holds: %s. Only the reviewer that made it takes it back." % _one_line(b)
+              for b in r.get("others_block") or []]
     t = r["target"]
     lines.append("Target: %s%s — %s" % (_one_line(t["title"]), " vs %s" % _one_line(t["base"])
                                         if t.get("base") and t["kind"] != "pr" else "", _one_line(r.get("slug", ""))))
@@ -1486,17 +1817,49 @@ def cmd_review(args: str = "", keys: tuple = (), platform: Optional[str] = None)
     words, root, problem = root_for(args, keys, platform)
     if problem:
         return problem
-    fresh = "--fresh" in words
-    r = run_review(" ".join(words), keys, platform, where=root, fresh=fresh)
-    record_in_pipeline(r)
+    return reply_of(" ".join(words), keys, platform, root, "--fresh" in words)
+
+
+def reply_of(args: str, keys: tuple, platform: Optional[str], root: Optional[str], fresh: bool) -> str:
+    """The review of ``args`` in ``root``, as its command answers it."""
+    from . import running
+    r = review_now(args, keys, platform, root, fresh)
+    text = format_review(r, platform)
+    then = _what_next(r)
+    return running.Reviewed(text, then) if then else text
+
+
+def review_now(args: str, keys: tuple, platform: Optional[str], root: Optional[str], fresh: bool = False,
+               then: str = "ready") -> dict:
+    """A review a person asked for, on the pipeline too. ``then``: as in ``pipeline.record_review``."""
+    r = run_review(args, keys, platform, where=root, fresh=fresh)
+    record_in_pipeline(r.get("stands") or r, then=then)
+    if r.get("diff_sha"):
+        try:
+            r["others_block"] = [_said_by(b) for b in blocks_of(r["diff_sha"], commit_of(r)) if identity(b) != identity(r.get("stands") or r)]
+        except Unreadable as e:
+            logger.warning("foreman: %s", e)
     try:  # a person reviewed this change: the agent's review budget for it starts again
         from . import pipeline
         ref = _pipeline_ref(r)
+        if ref is not None and r.get("stands") and pipeline.find(ref):
+            pipeline.record_event(ref, "Another review could not run (%s); the stored one still holds" % _short(r["error"], 120))
         if ref is not None:
             pipeline.reset_model_calls(ref)
     except Exception:
         logger.warning("foreman: cannot reset the review budget", exc_info=True)
-    return format_review(r, platform)
+    return r
+
+
+def _what_next(r: dict) -> Optional[dict]:
+    """The pull request a review was of, for the pane to go on with it (merge it, send it back) without typing."""
+    t = r.get("target") or {}
+    if t.get("kind") != "pr" or not r.get("repo") or r.get("verdict") in ("NO_REPOSITORY", "ERROR", NOT_REVIEWED):
+        return None
+    if (r.get("deterministic") or {}).get("verdict") != "CLEAN":
+        return None  # nothing to merge: the text says what to fix
+    return {"number": int(t["ref"]), "repo": r["slug"], "path": r["repo"], "head": r.get("head") or "",
+            "blocked": bool(blocking(r) or r.get("others_block"))}
 
 
 def _pipeline_ref(r: dict):

@@ -247,6 +247,17 @@ def _last(v: dict, slug: str, root: str) -> tuple:
     return rec, bool(rec) and (rec.get("head") != head or bool(v.get("uncommitted_files")))
 
 
+def _held(v: dict, slug: str, root: str) -> list:
+    """The reviews that block this change, whoever made them (``review.blocks_of``)."""
+    if v["kind"] == "pr":
+        return [] if v.get("error") else review.held_by_pr(root, v)
+    if not v.get("current"):
+        return []
+    commit = "" if v.get("uncommitted_files") else review.commit_of(
+        {"slug": slug, "head": v.get("head_oid"), "target": {"kind": "branch", "base": v.get("base")}})
+    return review.blocks_of(review.diff_sha(review.worktree_diff(Repo(root, budget=20))[0]), commit)
+
+
 def _review(v: dict, pr: Optional[dict], slug: str, root: str) -> tuple:
     """(the stored review to show or None, whether it stops a merge). ``pr``: the branch as its pull request, when that
     has exactly what is here; its own review comes first."""
@@ -256,6 +267,9 @@ def _review(v: dict, pr: Optional[dict], slug: str, root: str) -> tuple:
             mine, old = _stored(v, slug, root)
             if mine and (not rec or old is False):
                 rec, stale = mine, old
+        held = _held(v, slug, root)
+        if held and not (rec and stale is False and any(review.identity(rec) == review.identity(h) for h in held)):
+            rec, stale = held[-1], False  # another reviewer's, or of another commit with this same diff: it holds
         if not rec:
             return None, False
         rec = dict(rec, findings=[f for f in rec.get("findings") or [] if isinstance(f, dict)])
@@ -294,7 +308,7 @@ def _waits(v: dict, blocks: bool, note: str, unpushed: str) -> list:
         out += board.holds(v)
     if unpushed:
         out.append(("unpushed", unpushed))
-    if blocks and pipeline.level() != "off":
+    if blocks:  # the only one that does not stop a merge: the person may merge over it
         out.append(("review", board.REVIEW_BLOCKS))
     return [{"kind": kind, "text": _said(text, panel_api.MAX_TEXT)} for kind, text in out]
 
