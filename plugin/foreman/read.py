@@ -513,6 +513,8 @@ def _settings() -> dict:
     return {"auto_review": {"value": pipeline.level(), "choices": list(pipeline.LEVELS)},
             "max_bounces": {"value": pipeline.wanted_bounces(), "used": pipeline.max_bounces(), "min": 1,
                             "max": pipeline.MOST_BOUNCES, "hermes": bound if bound < pipeline.MOST_BOUNCES else None},
+            "review_minutes": {"value": review.minutes_now(), "chosen": pipeline.review_minutes(),
+                               "max": pipeline.MOST_MINUTES},
             "reviewer": dict(who, name=_said(who["name"]) if who["name"] else None,
                              notes=[_said(n, MAX_WORDS) for n in who["notes"]], provider=_said(who["provider"]),
                              model=_said(who["model"]), pick=review.picking()),
