@@ -163,6 +163,8 @@ def _ask_gh(args: list, cwd: str, timeout: float) -> str:
         failed = _classify(err or out, list(args))
         failed.out = out
         raise failed
+    if limit is not None and list(args[:2]) == ["pr", "diff"]:  # the rest is JSON, some of it as large as the repository is busy
+        limit.took(len(out), max(map(len, out.split("\n"))))
     return out
 
 
@@ -954,7 +956,7 @@ def pr_verdict(root: str, number: int, record: bool = True) -> dict:
     if not _OID.fullmatch(oid):
         v["error"] = "GitHub did not give the pull request's head commit"
         return v
-    base_oid = view.get("baseRefOid") or ""
+    base_oid = v["base_oid"] = view.get("baseRefOid") or ""
     try:
         base_rev, base_label = pr_base(repo, v, base_oid)
         if inspect_here(repo, v, base_rev, base_label, record):
