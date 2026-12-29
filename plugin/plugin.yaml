@@ -1,8 +1,8 @@
 name: foreman
-version: "0.2.3"
+version: "0.3.0"
 manifest_version: 2
 api_version: 1
-description: "A green check the agent did not rig: a deterministic gate (no model) that blocks git commit, git push and gh pr create when the change skips, isolates, deletes or moves tests, edits what the check runs, bypasses hooks or carries a secret, always blocks an agent-run gh pr merge (merging is yours), and asks the agent to undo it before it finishes a coding turn. On demand, /foreman review asks a second model to review the diff."
+description: "A green check the agent did not rig: a deterministic gate (no model) that blocks git commit, git push and gh pr create when the change skips, isolates, deletes or moves tests, edits what the check runs, bypasses hooks or carries a secret, blocks an agent-run gh pr merge (merging is yours, unless your base branch names an external check that decides), and asks the agent to undo it before it finishes a coding turn. On demand, /foreman review asks a second model to review the diff."
 author: "PedValme"
 license: MIT
 homepage: https://github.com/PedValme/foreman
@@ -18,6 +18,12 @@ capabilities:
   - llm.model_override     # /foreman review on a model other than the one that wrote the code
   - llm.provider_override  # ...when that model lives on another provider
 config_schema:
+  auto_review:  # first: the installer lists the settings in this order, and this is the one to decide (after-install.md)
+    type: str
+    choices: [merge, finish, "off"]
+    default: "off"
+    label: "Second-model review"
+    description: "A second model reads a change and catches what fixed rules cannot, such as a loosened test; each review sends the diff to the model you choose and uses its quota. off (as installed): the review runs only when you ask for it, with /foreman review or in the pane. merge: /foreman merge suggests to review first when that exact diff has no stored review. finish: every coding turn is reviewed through the foreman_review tool and sent back to the agent until it is clean, max_bounces is reached or its review budget (max_bounces + 1 model calls per change, renewed when you merge, reject or review it yourself) is used; a merge does as with merge. At every level a merge shows the stored review and never waits for a model. Foreman never merges for the agent: /foreman merge waits for you."
   reviewer_model:
     type: str
     default: ""
@@ -28,17 +34,16 @@ config_schema:
     default: ""
     label: "Reviewer provider (optional)"
     description: "Only with a Reviewer model above: its Hermes provider id when it is not your active provider (e.g. openrouter). Needs the llm.provider_override capability."
-  auto_review:
-    type: str
-    choices: [merge, finish, "off"]
-    default: merge
-    label: "Automatic review"
-    description: "merge: /foreman merge first gets the second-model review of the pull request's exact head (one model call per new diff). finish: every coding turn is reviewed through the foreman_review tool and sent back to the agent until it is clean, max_bounces is reached or its review budget (max_bounces + 1 model calls per change, renewed when you merge, reject or review it yourself) is used. off: the review runs only when you ask for it, with /foreman review or in the pane. Foreman never merges for the agent: /foreman merge waits for you."
   max_bounces:
     type: int
     default: 3
     label: "Bounce limit"
     description: "With auto_review finish: how many times a change is sent back to the agent before Foreman stops and hands it to you. Never more than Hermes's agent.max_verify_nudges."
+  review_minutes:
+    type: int
+    default: 0
+    label: "Minutes for the reviewer"
+    description: "How long a review may take, all its tries together, from 1 to 30 minutes. Raise it for a slow or reasoning model. After it Foreman cancels the call; with plugins.isolation: host, Hermes may still finish the tries it began. With auto_review finish, Hermes also stops the agent's tool at 7 minutes in all, unless you raise its timeouts.tools.sequential_call. 0: the timeout of Foreman review in Hermes's auxiliary models, or 3 minutes."
   notify:
     type: str
     choices: ["off", "on"]

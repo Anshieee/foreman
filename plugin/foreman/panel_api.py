@@ -24,7 +24,7 @@ import os
 import re
 import stat
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 PIPELINE_FILE = "pipeline.json"
 META_FILE = "pipeline-meta.json"  # pipeline.py: here only what GitHub last answered per repository
@@ -276,12 +276,14 @@ def read_snapshot(path: Optional[str] = None) -> dict:
     return {**out, "asks": asks} if asks else out
 
 
-def read_commands(directory: Optional[str] = None, now: Optional[float] = None) -> list:
+def read_commands(directory: Optional[str] = None, now: Optional[float] = None,
+                  mine: Optional[Callable[[dict], bool]] = None) -> list:
     """The day's ``/foreman`` commands (``running.py`` writes one record each), the newest first: ``{"id", "command",
     "sessions", "state", "elapsed", "headline", "output", "cut", "read", "options", "card"}``; ``read`` when the chat has the
     result, ``options`` the repositories to choose from when ``state`` is ``choose``, ``card`` the
     merge to confirm when it is ``confirm``. ``elapsed`` is in seconds,
-    counted here: the window may be on another machine, with another clock. Never raises."""
+    counted here: the window may be on another machine, with another clock. ``mine`` says of a record whether the one who
+    asks may see it (``running.mine``): the route, which cannot tell who asks, serves none. Never raises."""
     directory = directory or os.path.join(data_dir(), RUNNING_DIR)
     now = time.time() if now is None else now
     try:
@@ -296,10 +298,11 @@ def read_commands(directory: Optional[str] = None, now: Optional[float] = None) 
             if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_RUN_BYTES:
                 continue
             with open(path, "r", encoding="utf-8") as fh:
-                command = normalize_command(json.load(fh), name[:-5], now)
+                raw = json.load(fh)
+            command = normalize_command(raw, name[:-5], now)
         except (OSError, ValueError, RecursionError):
             continue
-        if command is not None:
+        if command is not None and (mine is None or mine(raw)):
             out.append(command)
     out.sort(key=lambda c: (c[1]["read"], -c[0]))  # what is running or unread is never crowded out
     return [c[1] for c in sorted(out[:MAX_COMMANDS], key=lambda c: c[0], reverse=True)]
@@ -365,7 +368,18 @@ def normalize_command(raw: Any, run_id: str, now: float) -> Optional[tuple]:
         "read": raw.get("delivered") is True,
         "options": options,
         "card": card,
+        "then": _then(raw.get("then")) if state == "done" else None,
     }
+
+
+def _then(raw: Any) -> Optional[dict]:
+    """The pull request a review was of: what the pane goes on with."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("head"), str) or not _SHA.match(raw["head"]):
+        return None
+    number, path = count(raw.get("number"), 1, 10 ** 9), text(raw.get("path"), 4096)
+    return None if number is None or not path else {
+        "number": number, "head": raw["head"], "path": path, "repo": text(raw.get("repo"), MAX_SHORT) or "",
+        "blocked": raw.get("blocked") is True}
 
 
 def normalize_card(raw: Any) -> Optional[dict]:
@@ -381,7 +395,19 @@ def normalize_card(raw: Any) -> Optional[dict]:
     return {"number": number, "head": raw["head"], "method": raw["method"], "repo": text(raw.get("repo"), MAX_SHORT) or "",
             "title": text(raw.get("title"), MAX_TITLE) or "", "base": text(raw.get("base"), MAX_SHORT) or "",
             "ci": text(raw.get("ci"), MAX_SHORT) or "", "closes": lines(raw.get("closes"), 10),
-            "notes": lines(raw.get("notes"), 8), "unreviewed": text(raw.get("unreviewed"), MAX_SHORT) or ""}
+            "notes": lines(raw.get("notes"), 8), "unreviewed": text(raw.get("unreviewed"), MAX_SHORT) or "",
+            "late": text(raw.get("late"), MAX_SHORT) or "", "review": _card_review(raw.get("review"), lines)}
+
+
+def _card_review(raw: Any, lines: Callable[[Any, int], list]) -> Optional[dict]:
+    """What a merge's card says of the stored review (``board._review_for_merge``)."""
+    if not isinstance(raw, dict) or raw.get("state") not in ("passed", "none", "failed", "blocked", "unread"):
+        return None
+    found = [f for f in (raw.get("findings") if isinstance(raw.get("findings"), list) else [])[:MAX_ITEMS] if isinstance(f, dict)]
+    return {"state": raw["state"], "line": text(raw.get("line"), MAX_TITLE) or "", "notes": lines(raw.get("notes"), 8),
+            "can": raw.get("can") is True, "first": raw.get("first") is True, "all": raw.get("all") is True,
+            "findings": [dict({k: text(f.get(k), 1000) or "" for k in ("severity", "file", "title", "why", "quote", "fix")},
+                              line=count(f.get("line"), 0, 10 ** 9) or 0) for f in found]}
 
 
 def _moment(value: Any) -> Optional[float]:

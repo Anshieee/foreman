@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 from tests_support import GitRepoCase  # first: it puts plugin/ on sys.path
-from foreman import board, commands, review
+from foreman import board, commands, pipeline, review
 
 SKIP = "@pytest.mark." + "skip"
 GHP = "ghp_"  # a GitHub token prefix, completed at runtime
@@ -490,6 +490,29 @@ class ModelChoice(ReviewCase):
             self.review(FakeCtx(llm), fresh=True)
             self.assertEqual((len(llm.calls), waits), (1, []))
 
+    def test_more_time_reviews_again_what_ran_out_of_it(self):
+        def minutes(value):
+            return mock.patch.object(pipeline, "SETTINGS_OVERRIDE", {"review_minutes": value})
+
+        def run():
+            llm = FakeLlm(exc=TimeoutError("Request timed out."))
+            return self.review(FakeCtx(llm)), len(llm.calls)
+        self.assertEqual([run()[1] for _ in range(3)], [1, 1, 0])  # the third is the stored failure
+        with minutes(3):
+            self.assertEqual(run()[1], 0)  # the time it already had
+        with minutes(20):
+            self.assertEqual([run()[1] for _ in range(3)], [1, 1, 0])
+        with minutes(10):
+            self.assertEqual(run()[1], 0)
+        with minutes(30):
+            llm = FakeLlm(parsed=answer())
+            self.assertEqual((self.review(FakeCtx(llm))["verdict"], len(llm.calls)), ("PASS", 1))
+        old = {"error": "x", "failures": 2}  # of a version that kept no limit: it had 180 seconds
+        self.assertEqual(review.failed_tries(old, {}), 2)
+        with minutes(4):
+            self.assertEqual(review.failed_tries(old, {}), 0)
+            self.assertEqual(review.failed_tries(None, {}), 0)
+
     def test_the_model_that_answered_is_named_when_hermes_routed_elsewhere(self):
         # Found in a real session: with no override Hermes routed the call to its fallback model, and Foreman said
         # "the host's default model" and "the same model that wrote the code".
@@ -561,6 +584,23 @@ class ModelChoice(ReviewCase):
         with mock.patch.object(review, "_TASK_DEFAULTS", {}):
             other_main = {"model": {"provider": "mainprov", "default": "newer-model"}}
             self.assertNotEqual(review.reviewer_key(choice, MAIN), review.reviewer_key(choice, other_main))
+
+    def test_the_time_set_in_hermes_is_the_one_a_try_gets(self):
+        # Hermes lets the caller's limit win and tells the person to raise this setting: Foreman has to pass it.
+        for value, seconds in ((600, 600.0), ("420", 420.0), (None, review.LLM_TIMEOUT_SECONDS),
+                               ("soon", review.LLM_TIMEOUT_SECONDS), (True, review.LLM_TIMEOUT_SECONDS),
+                               (0, review.LLM_TIMEOUT_SECONDS), (-5, review.LLM_TIMEOUT_SECONDS),
+                               (float("nan"), review.LLM_TIMEOUT_SECONDS), (1, 30.0), (99999, 1800.0)):
+            with self.subTest(value=value):
+                llm = FakeLlm(parsed=answer())
+                self.review(FakeCtx(llm), fresh=True, cfg=dict(MAIN, auxiliary={"foreman_review": {"timeout": value}}))
+                self.assertEqual(llm.calls[0]["timeout"], seconds)
+        both = dict(MAIN, auxiliary={"foreman_review": {"timeout": 600}})
+        for own, seconds in ((5, 300.0), ("7", 420.0), (99, 1800.0), (0, 600.0), (-1, 600.0), (True, 600.0), ("x", 600.0), (None, 600.0)):
+            with self.subTest(own=own), mock.patch.object(pipeline, "SETTINGS_OVERRIDE", {"review_minutes": own}):
+                self.assertEqual(review.llm_seconds(both), seconds)
+        for broken in ({}, {"auxiliary": None}, {"auxiliary": {"foreman_review": "x"}}):
+            self.assertEqual(review.llm_seconds(broken), review.LLM_TIMEOUT_SECONDS)
 
     def test_a_hermes_that_refuses_the_task_falls_back_to_the_host_model(self):
         class NoTask(FakeLlm):

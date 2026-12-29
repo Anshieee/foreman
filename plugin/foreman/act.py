@@ -86,6 +86,7 @@ ACTIONS: dict = {
     "review": lambda p: "review%s%s%s" % (_change(p), " --fresh" if p.get("fresh") is True else "", _repo(p)),
     "merge": lambda p: "merge %d%s" % (_number(p), _repo(p)),
     "confirm": lambda p: "merge %d --confirm %s" % (_number(p), _id(p)),
+    "anyway": lambda p: "merge %d --anyway %s" % (_number(p), _id(p)),  # over the block that card showed, and no other
     "cancel": lambda p: "merge %d --cancel %s" % (_number(p), _id(p)),
     "repositories": lambda p: "use",  # the ones to choose from, as the question the pane draws
     "notify_test": lambda p: "notify test",
@@ -208,13 +209,29 @@ def _use(params: dict, keys: tuple) -> tuple:
     return (lambda: board.cmd_use(path, keys, "local")), "use " + path
 
 
+def _review_first(params: dict, keys: tuple) -> tuple:
+    """A merge's card answered with "Review first": the card is spent, nothing is merged, and the pull request's review runs
+    as the command it is."""
+    number, wanted = _number(params), _id(params)
+    card = running.card(wanted, keys)
+    if card is None or card.held["number"] != number or running.take_card(wanted, keys) is None:
+        raise Refused("Foreman: that question is no longer open, so nothing was started.")
+    held = card.held
+    board._pipeline_call(pipeline.record_question_ended, held.get("ref"), "You asked for a review first")
+    running.close_choice(keys)  # the person moved on: no older command goes on with it
+    fresh = held.get("fresh") is True  # the last one could not run
+    args = "%d%s" % (number, " --fresh" if fresh else "")
+    # In the very folder the card was about, whatever repository the chat is in by now.
+    return (lambda: review.reply_of(args, keys, "local", held["root"], fresh)), "review %s%s" % (args, held["where"])
+
+
 def _choose(params: dict, keys: tuple) -> tuple:
     """The answer to "which repository?", and the command that was waiting for it goes on."""
     from . import commands
     wanted, option = _id(params), params.get("option")
     choice = running.open_choice(keys)
     if choice is None or choice.id != wanted:
-        running.close_card(wanted)
+        running.close_card(wanted, running.caller(keys))
         raise Refused("Foreman: that question is no longer open, so nothing was changed.")
     if isinstance(option, bool) or not isinstance(option, int) or not 1 <= option <= len(choice.options):
         raise Refused("Foreman: that repository is not one of the options.")
@@ -237,10 +254,11 @@ def _choose(params: dict, keys: tuple) -> tuple:
 SETTINGS: dict = {
     "auto_review": lambda v: isinstance(v, str) and v in pipeline.LEVELS,
     "max_bounces": lambda v: type(v) is int and 1 <= v <= pipeline.MOST_BOUNCES,  # not True, which is an int too
+    "review_minutes": lambda v: type(v) is int and 0 <= v <= pipeline.MOST_MINUTES,  # 0: back to Hermes's
     "notify": lambda v: isinstance(v, str) and v in ("on", "off"),
 }
-_LEVEL_SAYS = {"merge": "the second model reviews a pull request before you merge it",
-               "finish": "the second model reviews every coding turn, and a merge",
+_LEVEL_SAYS = {"merge": "a merge without a review of that change suggests to review it first",
+               "finish": "the second model reviews every coding turn, and a merge without a review suggests one first",
                "off": "a review runs only when you ask for it"}
 
 
@@ -250,6 +268,9 @@ def _save(key: str, value: Any) -> str:
         return notify.not_saved(problem)
     if key == "auto_review":
         return "Foreman: automatic review is now `%s`: %s." % (value, _LEVEL_SAYS[value])
+    if key == "review_minutes":
+        return ("Foreman: Hermes's own limit counts again for the reviewer: %g minutes in all." % review.minutes_now()
+                if not value else "Foreman: a review now has %d minute%s in all." % (value, "" if value == 1 else "s"))
     bound = pipeline.hermes_nudge_bound()
     return "Foreman: a change now goes back to the agent at most %d time%s.%s" % (
         value, "" if value == 1 else "s", " Hermes stops at %d (its `agent.max_verify_nudges`), so that is what counts."
@@ -320,6 +341,8 @@ def act(params: Any, sid: str) -> dict:
         work, typed = _use(params, keys)
     elif action == "choose":
         work, typed = _choose(params, keys)
+    elif action == "review_first":
+        work, typed = _review_first(params, keys)
     elif action == "reject":
         do, typed = _reject(params, keys)
         work = _in_chat(cwd, keys, do)
@@ -358,7 +381,8 @@ def rpc(params: Any = None, *, session_id: Optional[str] = None, **_kwargs) -> d
     if not isinstance(session_id, str) or not 0 < len(session_id) <= where.MAX_ID:
         return {"refused": "Foreman: open a chat first; an action belongs to one."}
     try:
-        return act(params, session_id)
+        with running.called_by(window=True):
+            return act(params, session_id)
     except Refused as e:
         return {"refused": str(e)}
     except Exception as e:  # the answer to a click is always something to read

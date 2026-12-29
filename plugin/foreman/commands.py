@@ -546,7 +546,8 @@ def cmd_help(args: str = "", keys: tuple = (), platform: Optional[str] = None) -
     lines += ["",
               "Foreman blocks git commit, git push and gh pr create when the change skips, deletes or moves tests, "
               "edits or weakens what the check runs, bypasses hooks or carries a secret; an agent-run gh pr merge is "
-              "always blocked (merging is yours: /foreman merge).",
+              "blocked (merging is yours: /foreman merge), unless the base's %s names the external check that decides "
+              "(`agent_merge`)." % detector.CONFIG_FILE,
               "A false positive is marked on its line with `%s` (or, for a file, a commit-message line `%s <path>: "
               "<reason>`). The mark never passes alone: it waits until you run `/foreman allow <id>`." % (MARKER, MARKER),
               "Pull requests and issues come from the GitHub CLI (`gh`) with its own login. `/foreman merge` and "
@@ -575,6 +576,10 @@ SUBCOMMANDS.update(_notify.SUBCOMMANDS)
 from . import running  # noqa: E402
 
 SUBCOMMANDS.update(running.SUBCOMMANDS)
+
+from . import offer  # noqa: E402
+
+SUBCOMMANDS.update(offer.SUBCOMMANDS)
 _AT_ONCE = ("help", "result")  # nothing to wait for: they never go through ``running``
 
 
@@ -594,14 +599,21 @@ def run_or_ask(fn: Callable[..., str], typed: str, rest: str, keys: tuple, platf
 
 
 def handle_slash(raw_args: str = "", session_id: str = "", session_key: str = "", **kwargs) -> str:
-    return running.shown(_reply(raw_args, session_id, session_key, **kwargs))
+    platform = kwargs.get("platform")
+    platform = platform if isinstance(platform, str) else gate._session_env("HERMES_SESSION_PLATFORM")
+    with running.called_by(getattr(kwargs.get("source"), "user_id", None), platform.lower() in gate.LOCAL_PLATFORMS):
+        out = _reply(raw_args, session_id, session_key, **kwargs)
+        said = running.shown(out)
+        # A reply that asks something of its own is not given a second question.
+        return said if isinstance(out, (running.Choice, running.MergeCard)) else offer.after(said, raw_args or "", _board._CTX, platform)
 
 
 # A phone's keyboard writes two dashes as one long one: `\u2014close` would be posted as the words of a public comment, and
 # `\u2014repo x` would leave the command on the chat's own repository. Whole options only, and only where options go (before
 # the words of a note, or closing the command): inside a note, a dash is the person's own.
-_LONG_OPTION = re.compile("[\u2013\u2014](repo|close|yes|head|fresh|squash|merge|rebase|confirm|cancel|deny|undo|pin|for)(?:=.*)?")
-_TAKES_A_VALUE = ("--repo", "--head", "--confirm", "--cancel", "--for")
+_LONG_OPTION = re.compile("[\u2013\u2014](repo|close|yes|head|fresh|squash|merge|rebase|confirm|anyway|cancel|deny|undo|pin|for"
+                          "|over-review|without-review)(?:=.*)?")
+_TAKES_A_VALUE = ("--repo", "--head", "--confirm", "--anyway", "--cancel", "--for", "--over-review")
 
 
 def _short_dashes(raw: str) -> str:
@@ -679,7 +691,7 @@ def _answer_choice(rest: str, keys: tuple, platform: Optional[str]) -> Optional[
     if button:
         arg = button.group(1)
         if choice is None or choice.id != button.group(2):  # never another question's number, nor a list's
-            running.close_card(button.group(2))
+            running.close_card(button.group(2), running.caller(keys))
             return "Foreman: that question is no longer open, so nothing was changed. Type the command again.", None
     if choice is None:
         return None

@@ -13,7 +13,10 @@ Both are thin: for each thing OpenCode tells them, they run `python3 -I <this cl
 one request (`../foreman_hosts/neutral.py`) and do what the answer says. OpenCode's own words for Foreman live in
 `../foreman_hosts/opencode.py`.
 
-Needs Python 3.9 or newer as `python3` on the PATH OpenCode runs with, and git. No npm dependency, no build step.
+Needs Python 3.9 or newer and git. By default the server and TUI run `python3` on the PATH OpenCode runs with.
+If the interpreter has another name (for example, `python` on Windows), set `FOREMAN_PYTHON` to the executable
+name or its full path before starting OpenCode. If OpenCode's background service is already running, run
+`opencode service restart` from a shell that has the variable. No npm dependency, no build step.
 
 ## Install it
 
@@ -93,7 +96,7 @@ of `examples/cart` with the link above:
 
 - **Before the agent's shell command.** `git commit`, `git push` and `gh pr create` are inspected and refused with
   the file and line when the change skips, deletes or moves tests, edits what the check runs, bypasses hooks or
-  carries a secret; the model reads Foreman's message as the tool's error. An agent-run `gh pr merge` is always
+  carries a secret; the model reads Foreman's message as the tool's error. An agent-run `gh pr merge` is
   refused. Seen: a `sed` that added `@unittest.skip` and then `git add -A && git commit -m wip` was refused with
   `[test-skipped] tests/test_cart.py:10` and no commit was made; `gh pr merge 7` was refused.
 - **Before an automation is stored** (tested, not seen in a session; OpenCode 2.6.7's source read). OpenCode runs an
@@ -157,10 +160,10 @@ terminal, a plugin the agent plants):
   pick. Seen: `use` with two repositories, picked and pinned; the same dialog stayed open in a TUI started with
   `--auto`.
 - **Merge and reject**: `/foreman merge <pr>` and `/foreman reject <pr> [--close] [note]`, as on pi (see
-  `../README.md`): the review first, then your confirmation in the select dialog, then exactly `gh pr merge <pr>
+  `../README.md`): your confirmation in the select dialog, with what the stored review found or **Review first** when there is none, then exactly `gh pr merge <pr>
   --repo <host/owner/name> --squash --delete-branch --match-head-commit <the commit inspected>`. Seen on the demo repository: `/foreman reject
   3 --close` asked "Post the comment and close PR #3?" with its three options, and Escape posted nothing; `/foreman
-  merge 3` refused a BLOCKED pull request before any review; `/foreman merge 21`, on a throwaway pull request,
+  merge 3` refused a BLOCKED pull request before any review; `/foreman merge 21`, on a throwaway pull request, when a merge still made the review itself,
   started the review (an OpenCode session of its own; about a minute with only the "Foreman is working" notice),
   asked "Merge PR #21 of PedValme/foreman-demo (8ef72a5, squash) into main?" in the select dialog and, on Merge,
   merged it by squash and showed the review's verdict and who reviewed. `/foreman reject 3 <note>` posted the
@@ -284,7 +287,7 @@ Foreman's TUI part; through the server command (the apps, the HTTP API) `/forema
   the agent's `opencode run '/foreman merge 7'` is refused anyway.
 - **Two `/foreman` in the TUI's list.** With the folder install, typing `/foreman` lists the server command and the
   TUI part's command under one name (seen); whichever you pick, the TUI part runs.
-- **When the plugin cannot run Python** (no `python3`, an error, no answer within 30 seconds), the agent keeps
+- **When the plugin cannot run Python** (no configured interpreter, an error, no answer within 30 seconds), the agent keeps
   working: a shell command that names git or gh with commit, push, pr or config goes to you as an ask (refused with
   nobody there), every other call runs, and the error is shown once per session, when the run ends, as a failed
   session hook.

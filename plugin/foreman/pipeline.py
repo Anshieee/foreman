@@ -36,6 +36,7 @@ agent cannot write them (``gate.STORE_FILES``).
 """
 from __future__ import annotations
 
+import atexit
 import contextlib
 import contextvars
 import hashlib
@@ -70,10 +71,11 @@ STATUSES = {"gate": ("pass", "fail", "pending", "skipped"),
             "merge": ("pending", "done", "refused", "skipped")}
 DONE = ("merged", "rejected")
 LEVELS = ("merge", "finish", "off")
-DEFAULT_LEVEL = "merge"
+DEFAULT_LEVEL = "off"
 DEFAULT_MAX_BOUNCES = 3
+MOST_MINUTES = 30  # the most a review may take, all its tries together
 MOST_BOUNCES = 10  # the most the interface offers: each one may be a model call
-NOTIFY_KINDS = ("ready", "needs_owner", "merged", "rejected")
+NOTIFY_KINDS = ("ready", "needs_owner", "merged", "rejected", "agent_merge")
 
 # Tests replace these: the clock (epoch seconds), the settings and the notifier.
 CLOCK: Callable[[], float] = time.time
@@ -102,7 +104,8 @@ def setting(key: str, default: Any = None) -> Any:
 
 
 def level() -> str:
-    """``auto_review``: merge (the default), finish or off. Anything else counts as merge."""
+    """``auto_review``: off (the default), merge or finish. Anything else counts as the default. No level makes a merge
+    wait for a model or call one: at merge and finish it suggests a review first when it has none."""
     raw = setting("auto_review", DEFAULT_LEVEL)
     if raw is False:  # YAML 1.1 reads an unquoted `off` as false
         return "off"
@@ -132,6 +135,15 @@ def wanted_bounces() -> int:
 def max_bounces() -> int:
     """``max_bounces``, never more than Hermes's own nudge bound."""
     return min(wanted_bounces(), hermes_nudge_bound())
+
+
+def review_minutes() -> int:
+    """``review_minutes`` as the person set it, 1 to ``MOST_MINUTES``; 0 when they did not."""
+    try:
+        value = setting("review_minutes", 0)
+        return 0 if isinstance(value, bool) else min(max(0, int(value)), MOST_MINUTES)
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 # ─── Time ────────────────────────────────────────────────────────────────────
@@ -308,9 +320,20 @@ def in_hook() -> bool:
     return bool(_IN_HOOK.get())
 
 
+@contextlib.contextmanager
+def patience(seconds: float = grants.LOCK_SECONDS):
+    """What one command may wait for the store's lock in all, however many things it records."""
+    token = _WAIT_LEFT.set([seconds])
+    try:
+        yield
+    finally:
+        _WAIT_LEFT.reset(token)
+
+
 def flush_notifications() -> None:
-    """Send the notifications queued inside hooks. Called from non-hook entry points (every /foreman command, the
-    tool handlers) and by every non-hook update. Never raises; does nothing inside a hook."""
+    """Start sending the notifications that wait (queued inside hooks, or left by a process that ended). Called from
+    non-hook entry points (every /foreman command, the tool handlers), which do not wait for it. Never raises; does
+    nothing inside a hook."""
     if in_hook():
         return
     try:
@@ -318,8 +341,160 @@ def flush_notifications() -> None:
             waiting = bool(_load_meta()["pending_notifications"])
     except Exception:
         return
-    if waiting:
-        _mutate(lambda data, meta: None)
+    if waiting and _notices_on():
+        _send_apart()
+    elif waiting:
+        _mutate(lambda data, meta: None)  # turned off: they are for nobody
+
+
+# ─── Notices, apart from every command ───────────────────────────────────────
+# A notification runs `hermes send`, up to 60 s: no command waits for it. It waits in the store, one worker sends them one
+# at a time, and each leaves the store only once it was tried: what a process that ends could not send, the next one sends.
+
+EXIT_SECONDS = 2.0  # a process that ends (a one-shot session) waits this long for the notice on its way
+_sending: dict = {}  # the state's folder -> [how many its worker may still send, how many times it was asked to]
+_sending_lock = threading.Lock()
+_workers: list = []
+_closing = threading.Event()
+
+
+def _notices_on() -> bool:
+    if NOTIFIER is not None:
+        return True
+    try:
+        from . import notify
+        return notify.enabled()
+    except Exception:
+        return False
+
+
+def _start_sender(run: Callable[[], None]) -> None:  # the tests send at once
+    def apart() -> None:  # in the command's context (Hermes keeps the profile there), without its limits of time
+        detector.WITHIN.set(None)
+        _WAIT_LEFT.set(None)
+        run()
+    worker = threading.Thread(target=contextvars.copy_context().run, args=(apart,), name="foreman-notices", daemon=True)
+    _workers[:] = [w for w in _workers if w.is_alive()] + [worker]
+    worker.start()
+
+
+def _send_apart() -> None:
+    """Have a few of the notices that wait sent, by the one worker of this state; it is started when there is none."""
+    key = grants.store_dir()
+    with _sending_lock:
+        asked = _sending.get(key)
+        _sending[key] = [MAX_SEND_PER_CALL, asked[1] + 1 if asked else 1]
+    if asked:
+        return
+    try:
+        _start_sender(lambda: _send_waiting(key))
+    except RuntimeError:  # no thread can start: this process is ending, and they stay in the store
+        with _sending_lock:
+            _sending.pop(key, None)
+
+
+def _send_waiting(key: str) -> None:
+    ours = True  # the entry of ``_sending``, until this worker takes it out: then another one may have its own
+    try:
+        with grants.held(_path(".notices.lock"), "the notices", 0) as mine:  # not when another process sends them now
+            while mine and not _closing.is_set():
+                with _sending_lock:
+                    left, asked = _sending[key]
+                    if left <= 0:
+                        del _sending[key]
+                        ours = False
+                        return
+                    _sending[key][0] = left - 1
+                if not _notices_on():  # turned off since: nothing more goes out
+                    _change_waiting(lambda waiting: waiting.clear())
+                    return
+                event = _next_to_send(key)
+                if event is None:
+                    with _sending_lock:
+                        if _sending[key][1] == asked:  # else one came while this looked
+                            del _sending[key]
+                            ours = False
+                            return
+                    continue
+                said = _send(event)
+                if _closing.is_set() and not (isinstance(said, dict) and said.get("sent")):
+                    return  # cut short by the end of the process: it stays
+                _sent_away(event, key)
+    except Exception:
+        logger.warning("foreman: cannot send the notices that wait", exc_info=True)
+    finally:
+        if ours:
+            with _sending_lock:
+                _sending.pop(key, None)
+
+
+MAX_TRIES = 2  # processes that may end while they send one notice, before it goes behind the others for its last try
+_tried: dict = {}  # the state's folder -> the notices this process has sent, or tried to: once each at most
+
+
+def _name_of(event: dict) -> str:
+    return json.dumps({k: v for k, v in event.items() if k not in ("tries", "last")}, sort_keys=True, default=str)
+
+
+def _change_waiting(change: Callable[[list], Any]) -> Any:
+    """``change`` applied to the notices that wait, and saved; None, and nothing written, without the store's lock."""
+    with _alone() as mine:
+        if not mine or not _meta_usable():
+            return None
+        meta = _load_meta()
+        out = change(meta["pending_notifications"])
+        _write(META_FILE, meta)
+        return out
+
+
+def _next_to_send(key: str) -> Optional[dict]:
+    """The first notice this process has not tried, with the try noted in the store before it is made: a process that dies
+    sending it has counted. After ``MAX_TRIES`` it goes to the back, for one more, and then it is dropped."""
+    tried = _tried.setdefault(key, set())
+
+    def pick(waiting: list) -> Optional[dict]:
+        waiting[:] = [e for e in waiting if _name_of(e) not in tried]  # one that could not be taken out when it was sent
+        for event in list(waiting):
+            tries = event.get("tries") if type(event.get("tries")) is int else 0
+            if event.get("last"):
+                if tries > MAX_TRIES:
+                    waiting.remove(event)
+                    logger.warning("foreman: a notice about %s was dropped: %d processes ended while they sent it", _label(event), tries)
+                    continue
+            elif tries >= MAX_TRIES:
+                waiting.remove(event)
+                waiting.append(dict(event, last=True))
+                continue
+            event["tries"] = tries + 1
+            return event
+        later = next((e for e in waiting if e.get("last") and e.get("tries") == MAX_TRIES), None)
+        if later is not None:
+            later["tries"] = MAX_TRIES + 1
+        return later
+    event = _change_waiting(pick)
+    if event is not None:
+        tried.add(_name_of(event))
+        event = {k: v for k, v in event.items() if k not in ("tries", "last")}
+    return event
+
+
+def _sent_away(event: dict, key: str) -> None:
+    """Out of the store. Without its lock it stays there, and ``_tried`` keeps this process from sending it again."""
+    name = _name_of(event)
+
+    def out(waiting: list) -> bool:
+        waiting[:] = [e for e in waiting if _name_of(e) != name]
+        return True
+    if _change_waiting(out):
+        _tried[key].discard(name)  # a later one that says the same is another notice
+
+
+@atexit.register
+def _before_the_end() -> None:
+    end = time.monotonic() + EXIT_SECONDS
+    for worker in list(_workers):
+        worker.join(max(0.0, end - time.monotonic()))
+    _closing.set()
 
 
 def state() -> tuple:
@@ -351,7 +526,7 @@ def _alone():
 
 
 def _mutate(fn: Callable[[dict, dict], Any]) -> Any:
-    """Apply ``fn(data, meta)`` under the lock and save both files; send the notifications it queued after saving.
+    """Apply ``fn(data, meta)`` under the lock and save both files; have the notifications it queued sent, without waiting.
     One writer at a time, among the processes too: without the lock it could erase what another one just wrote. When the
     lock does not come, or a state that is there cannot be read, nothing is written and the answer is None. Never raises: the pipeline is a record, and a failure to keep it must not
     break a hook or a command."""
@@ -374,12 +549,12 @@ def _mutate(fn: Callable[[dict, dict], Any]) -> Any:
             result = fn(data, meta)
             outbox = [e for e in meta.pop("_outbox")  # a repository for trials tells nothing
                       if inbox.followed_as(data["follow"], e.get("repo"), e.get("root")) != inbox.TRIALS]
-            if in_hook():  # queued, sent later from outside the hook (each event was de-duplicated when queued)
-                meta["pending_notifications"].extend(outbox)
-                outbox = []
-            else:  # a few at a time, so one command never waits on a long backlog of `hermes send`
-                waiting = meta["pending_notifications"] + outbox
-                outbox, meta["pending_notifications"] = waiting[:MAX_SEND_PER_CALL], waiting[MAX_SEND_PER_CALL:]
+            # They wait in the store, and are sent apart from this (each event was de-duplicated when queued); from inside a
+            # hook, not until the next command.
+            meta["pending_notifications"].extend(outbox)
+            if not in_hook() and not _notices_on():
+                meta["pending_notifications"] = []
+            waiting = bool(meta["pending_notifications"]) and not in_hook()
             _prune(data, meta)
             _write(PIPELINE_FILE, _whole_file(data, was))
             _write(META_FILE, meta)
@@ -387,8 +562,8 @@ def _mutate(fn: Callable[[dict, dict], Any]) -> Any:
         logger.warning("foreman: cannot update the pipeline", exc_info=True)
         return None
     _panel_changed()
-    for event in outbox:
-        _send(event)
+    if waiting:
+        _send_apart()
     return result
 
 
@@ -401,7 +576,8 @@ def _panel_changed() -> None:
         logger.debug("foreman: cannot tell the panel", exc_info=True)
 
 
-def _send(event: dict) -> None:
+def _send(event: dict) -> Any:
+    """What the notifier answered (``notify.send``: whether it was sent); None when it failed."""
     sender = NOTIFIER
     if sender is None:
         try:
@@ -410,11 +586,12 @@ def _send(event: dict) -> None:
         except Exception:
             sender = None
     if not callable(sender):
-        return
+        return None
     try:
-        sender(event)
+        return sender(event)
     except Exception:
         logger.warning("foreman: the notifier failed", exc_info=True)
+        return None
 
 
 # ─── Items ───────────────────────────────────────────────────────────────────
@@ -1095,16 +1272,50 @@ def _finish(item: dict, stage: str, meta: dict) -> None:
     meta["model_calls"].pop(_budget_key(item), None)
 
 
-def record_merged(ref: Ref, method: str) -> None:
+OVER_THE_BLOCK = "merged over the reviewer's block"
+
+
+def record_merged(ref: Ref, method: str, over: str = "") -> None:
+    """``over``: what the reviewer's block said, when the person merged in spite of it."""
     def apply(data, meta):
         at = now_iso()
         item = _ensure(data, ref, at, meta)
-        stage_of(item, "owner").update(status="approved", at=at)
+        stage_of(item, "owner").update(status="approved", at=at, **({"detail": OVER_THE_BLOCK} if over else {}))
         stage_of(item, "merge").update(status="done", detail=method, at=at)
+        item.pop("agent_merge", None)  # one that was let through and did not happen
         _finish(item, "merged", meta)
-        _event(item, "Merged (%s) after your approval" % method, at)
+        _event(item, "Merged (%s) after your approval%s" % (method, ", over the reviewer's block: %s" % over if over else ""), at)
         _queue(meta, item, "merged", "%s merged (%s)" % (_label(item), method))
     _mutate(apply)
+
+
+def record_agent_merge(ref: Ref, method: str, under: str) -> bool:
+    """The gate let the agent merge ``ref``'s commit, ``under`` the check that says so. Whether it was merged is GitHub's to say
+    (``agent_merged``): this is written before the command runs. True once it is written."""
+    def apply(data, meta):
+        at = now_iso()
+        item = _ensure(data, ref, at, meta)
+        item["agent_merge"] = {"head": ref.head, "method": method, "under": _one_line(under, 200)}
+        text = "Foreman let the agent merge %s (%s), under %s" % ((ref.head or "")[:7], method, under)
+        if not item["events"] or item["events"][-1].get("text") != _one_line(text, 300):
+            _event(item, text, at)
+        _queue(meta, item, "agent_merge", text)
+        return True
+    return _mutate(apply) is True
+
+
+def agent_merged(item: dict, meta: dict, head: Optional[str], at: str) -> bool:
+    """GitHub shows ``item`` as merged: when it is the commit that the agent was allowed to merge, that is written beside it. Not that the
+    agent did it: a person may have merged that commit there, with the same account."""
+    let = inbox._dict(item.get("agent_merge"))
+    if not head or let.get("head") != head:
+        item.pop("agent_merge", None)
+        return False
+    stage_of(item, "owner").update(status="skipped", detail="", at=at)
+    stage_of(item, "merge").update(status="done", detail="on GitHub", at=at)
+    _finish(item, "merged", meta)
+    _event(item, "Merged on GitHub, after Foreman let the agent merge it, under %s" % let.get("under"), at)
+    return True
 
 
 def record_seen_merged(ref: Ref) -> None:
@@ -1112,7 +1323,7 @@ def record_seen_merged(ref: Ref) -> None:
     def apply(data, meta):
         at = now_iso()
         item = _ensure(data, ref, at, meta)
-        if item["stage"] == "merged":
+        if item["stage"] == "merged" or agent_merged(item, meta, ref.head, at):
             return
         stage_of(item, "owner").update(status="skipped", detail="", at=at)
         stage_of(item, "merge").update(status="done", detail="on GitHub", at=at)

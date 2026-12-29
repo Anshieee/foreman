@@ -32,17 +32,19 @@ reasons and the alternatives, are in [`docs/decisions/`](decisions/).
    the panel is the permanent view of what Foreman is doing (rule 28), on whenever Hermes lets it be; nothing needs it.
 7. **Merge and reject with reasons.** A merge runs through Hermes's terminal tool after the person confirms (rule
    14; Hermes itself shows no approval prompt for it, checked in v0.23.0); a rejection leaves its reasons as a
-   comment on the pull request. Never an automatic merge.
+   comment on the pull request, posted at once when typed and shown first in Desktop's form. Never an automatic merge:
+   a base branch with a merge queue is refused, and one Foreman could not check is said before the person confirms.
 8. **The reviewer is a second model.** An optional model review of the diff through `ctx.llm` (host-owned
    credentials), on a model different from the main one: by default the user's configured fallback model. If only
-   the main model is available, the verdict says the reviewer is the same model. It never runs inside a hook.
+   the main model is available, the verdict says the reviewer is the same model. It never runs inside a hook, nor inside a merge.
 9. **Other sources.** A SARIF 2.1.0 file (hermes-security exports one) can add blockers by severity.
 10. **CI mode.** The same detector runs as a command for a required check, where independence is real: as a
     GitHub Action (`action.yml` at the root) or as the workflow to copy (`examples/foreman-check.yml`).
 11. **Works without GitHub.** Without `gh` or a remote, everything that only needs local git still works.
 12. **Catalog rules are product rules.** Public surfaces only, credentials only through Hermes, approvals never
     bypassed, clean failure when unattended, every risky behaviour disclosed in the README, declared capabilities
-    equal to registered ones. No telemetry. The gate itself makes no network call; three things reach the network,
+    equal to registered ones. No telemetry. The gate itself makes no network call, but for the agent's own merge (rule 18): then it
+    asks GitHub, with the user's `gh`, whether it may. Three things reach the network,
     all asked for and disclosed: the user's own `gh` (the board, verdicts, merge, reject, what the open panel
     shows of a repository or a change, and, when a view of Foreman is opened, refreshed or on screen, how the followed
     changes stand on GitHub: never from a hook, never on a timer), the review's model call
@@ -50,9 +52,16 @@ reasons and the alternatives, are in [`docs/decisions/`](decisions/).
 13. **Clean is not ready.** Foreman says CLEAN or BLOCKED about rigging; whether a pull request can merge
     (conflicts, draft, GitHub still computing) is said apart. CI is shown and never decides, also not whether a pull
     request waits for the person. What GitHub says never approves, unblocks or counts as a review.
-14. **A merge needs a person.** `/foreman merge` asks before merging; with nobody to ask it merges nothing and
-    prints the command to confirm by typing it. Refusals (BLOCKED, conflicts, draft) cannot be overridden.
-15. **One line for every change.** write → gate → second-model review → bounce → the owner approves → merge. Each
+14. **A merge needs a person (or what rule 18 lets the base name), and waits for nobody else.** `/foreman merge` asks before merging; with nobody to ask it merges
+    nothing and prints the command to confirm by typing it. The gate's refusals (BLOCKED, INCOMPLETE, a finding not allowed) and
+    GitHub's (conflicts, draft, a merge queue) cannot be overridden. It never waits for a model or calls one, at any level: it shows
+    the stored review of that exact diff, or says that there is none and offers to review first, apart. When the reviewer
+    blocks, the person, never the agent, may merge anyway after seeing each finding: an answer about that commit and
+    that review, recorded, which `--yes` never covers. A block holds for its exact diff, and for its commit into the same base
+    however the diff is written, until the same reviewer takes it back, and a
+    review that could not be read is said as that, never as none. What changed while the person answered is asked again. Git and GitHub have 60 seconds in all before the question, and 60 more once it is
+    answered; then it refuses, names what did not answer, and nothing is merged or passed as clean ([0020](decisions/0020.md)).
+15. **One line for every change.** write → gate → second-model review (when there is one) → bounce → the owner approves → merge. Each
     change has one persisted state with its stages and events; the board, `/foreman pipeline`, the notifications
     and the Desktop panel all read that same state. One place says from it whose turn a change is, and every view gives
     the same number: what waits for the person. An open pull request whose branch is in the clone counts once its present
@@ -61,27 +70,36 @@ reasons and the alternatives, are in [`docs/decisions/`](decisions/).
     zero ([0017](decisions/0017.md)). Every view opens with that sentence and those decisions; what is put off, blocked, in
     progress, finished or of a repository for trials is one folded line each, with why. A repository the person marks as
     for trials counts nowhere and tells nobody, and its gate is the same ([0018](decisions/0018.md)).
-16. **Review levels.** `auto_review`: `merge` (default — the second model reviews when someone asks to merge),
-    `finish` (the loop inside the agent's turn: review, bounce, fix, re-review, at most `max_bounces`), `off`.
-    A review is bound to the exact diff: the same diff never calls the model twice. Verified blocking findings
-    refuse a merge and cannot be overridden.
+16. **Review levels.** `auto_review`: `off` (as installed: a review runs only when the person asks), `merge` (a merge
+    without a review of that diff suggests to review it first), `finish` (the loop inside the agent's turn: review, bounce,
+    fix, re-review, at most `max_bounces`; as `merge` when merging). An unknown value counts as `off`.
+    A review is bound to the exact diff: the same diff never calls the model twice, asked for at once included. The
+    second model informs and never holds a person: its minutes are a total for all its tries, and what its verified blocking findings
+    do to a merge is rule 14's.
+    While no level is saved, the person is asked once per profile whether they want it, after the reply of a command or on a card of
+    the pane; it holds nothing, an unanswered question leaves it off, and the agent can neither see nor answer it ([0021](decisions/0021.md)).
 17. **One vocabulary.** CLEAN, BLOCKED, INCOMPLETE (something it was told to inspect could not be read) and NEEDS
     YOUR OK (waiting for `/foreman allow`), the same in every view, the tool and CI.
-18. **The agent never merges.** An agent-run `gh pr merge` is blocked in every approval mode; only a person's
-    `/foreman merge` merges.
+18. **The agent does not merge, unless the repository names who decides instead.** An agent-run `gh pr merge` is blocked in
+    every approval mode; a person's `/foreman merge` merges. The one exception is off by default: when the base's
+    `.foreman.json`, read from GitHub at that moment and never from the change, names an external check and the App that
+    publishes it (`agent_merge`), the agent may merge its own pull request, by one exact command held to its commit, while
+    that check is green there and everything else a merge asks holds. What cannot be read is refused, and what Foreman or a
+    stored review blocks stays blocked ([0022](decisions/0022.md)).
 19. **Notices are off until asked for.** A notification is plain text through the user's own Hermes gateway, sent
-    only after the person turns them on (`/foreman notify on`, or the same setting) or asks for a test; the commands in it pass every check again.
+    only after the person turns them on (`/foreman notify on`, or the same setting) or asks for a test; the commands in it pass every check again. No command waits for one: they go out one at a time in the
+    background, and what was not tried yet stays queued.
     Outside Hermes it is a notice of the computer's own, off too, per harness, that says only how many things wait.
 20. **The panel decides nothing.** The Desktop panel reads Foreman's own state, and a button asks Foreman for one
     action of a closed list: the work of the `/foreman` command a person would type, by the same function, with the same
     checks and confirmations (rules 14 and 18). It is asked through a plugin method Hermes opens only to a window that
     may control that chat; no tool and no REST route leads to it. What it shows of a repository or a change it asks
     Foreman for (`plugin.foreman.read`), which reads git and the user's `gh`, never a model, and writes nothing but, for
-    what waits, what GitHub said of the followed changes and Foreman's own scan of them ([0017](decisions/0017.md)). The
+    what waits, what GitHub said of the followed changes and Foreman's own scan of them ([0017](decisions/0017.md)), and that rule 16's question was shown. The
     panel itself never calls `gh`, git or the network, and what is confirmed is confirmed on a card, or a form, that
     names it exactly: a merge, a rejection and a "not now" are held to the commit it showed, a rejection to its comment too, an
-    allow or a no to one finding in one repository, and what is said of a whole repository to its name or folder. Of the settings that method changes three, each to a value of a
-    closed list: when the review runs, the bounce limit, and notices on or off, on only where a destination is already
+    allow or a no to one finding in one repository, and what is said of a whole repository to its name or folder. Of the settings that method changes four, each to a value of a
+    closed list: when the review runs, the bounce limit, the reviewer's minutes, and notices on or off, on only where a destination is already
     set; where notices go is typed by the person ([0013](decisions/0013.md)). It also saves the reviewer the person picks in
     Hermes's own model menu, only when Hermes granted Foreman to use it, and gives the choice back to Hermes ([0019](decisions/0019.md)).
 21. **Only the plugin is installed.** The plugin lives in `plugin/`; the tests, examples and documentation stay in
@@ -106,7 +124,7 @@ reasons and the alternatives, are in [`docs/decisions/`](decisions/).
 25. **Outside Hermes the reviewer is a fresh session that did not write the code.** Foreman launches it (never the
     writing agent), without tools, with the diff, and verifies its answer as rule 8's review does. The user picks
     its model and effort; with nothing picked, the same model one effort level up, and the verdict says so. It
-    reviews when someone asks to merge; on every turn only if the user turns it on (off by default, per harness,
+    reviews when the person asks, "Review first" in a merge's dialog included; on every turn only if the user turns it on (off by default, per harness,
     with rule 16's limits), and only where the harness's end-of-turn hook waits for a review: one started and cut
     off is paid for and never read. Here it is "the review", never "the second model". What the review says about its
     own reviewer is part of the verdict's truth: it names the session's model only when the harness names it, never
@@ -129,8 +147,10 @@ reasons and the alternatives, are in [`docs/decisions/`](decisions/).
     finding fails unless the user turns that off.
 28. **A command is never silent.** Where the host sends a slash command with a deadline (Hermes Desktop), a
     `/foreman` command shows that it was received and is working, and then its result or its failure; it runs once
-    however often the host sends it, and one that died says so. In Desktop the panel keeps it in view until it is
-    read, and Foreman suggests the panel where it is off.
+    however often the host sends it, and one that died says so. A review says that it is working and when it ended, also one
+    started from a button, and its result offers to merge or send back. In Desktop the panel keeps it in view, while its
+    chat is on screen, until it is read, and Foreman suggests the panel where it is off. Its result and what it asks are for the chat, the user and
+    the profile that sent it: nobody else reads or answers them, and each is answered once.
 
 ## Not covered
 Publishing GitHub checks from the agent, and rework metrics. Buttons on the pushed notification itself and Hermes's

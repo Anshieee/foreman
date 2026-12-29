@@ -88,6 +88,9 @@ if (scenario === "reads") {
   out.dismissed = await type("merge 7")
   pick = (options) => options.find((o) => o.value === "cancel")?.value
   out.cancelled = await type("merge 7")
+  const answers = ["review", "cancel"] // the review runs, and the merge asks again with it
+  pick = (options) => options.find((o) => o.value === answers[0])?.value && answers.shift()
+  out.reviewed = await type("merge 7")
   pick = (options) => options.find((o) => o.value === "merge")?.value
   out.merged = await type("merge 7")
 } else if (scenario === "reject") {
@@ -100,6 +103,8 @@ if (scenario === "reads") {
 } else if (scenario === "endless") {
   pick = (options) => options[0].value
   out.endless = await type("use")
+} else if (scenario === "python-selection") {
+  out.help = await type("help")
 } else if (scenario === "broken") {
   process.env.PATH = join(repo, "no-python-here")  // no python3: the Python side cannot answer
   out.broken = await type("status")

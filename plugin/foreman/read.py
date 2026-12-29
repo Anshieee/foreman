@@ -3,7 +3,8 @@ person (``ctx.register_rpc("read")``, read-only).
 
 - One core: every verdict, reason, CI phrase, readiness and coverage comes from the function its ``/foreman`` command uses,
   as data. Unlike the command, nothing is recorded: a marked finding is not noted as waiting, no gate goes on the line. What
-  waits for the person asked with ``look`` is the exception: GitHub's facts are saved first (``reconcile``).
+  waits for the person asked with ``look`` is the exception: GitHub's facts are saved first (``reconcile``). And ``offer``
+  notes that the question about the review was shown.
 - The call shares the chat's connection with everything the person sends, and ``gh`` or a verdict may take a minute. So
   the work runs in a thread, one per question; what is not ready after ``WAIT_SECONDS`` is ``{"pending": true}``, and when
   it lands an event makes the pane ask again.
@@ -24,7 +25,7 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
-from . import act, board, commands, detector, gate, grants, inbox, notify, panel_api, pipeline, reconcile, review, where
+from . import act, board, commands, detector, gate, grants, inbox, notify, offer, panel_api, pipeline, reconcile, review, running, where
 from .detector import MARKER, GitError, Repo
 from .verdicts import ALL, CLEAN
 
@@ -247,6 +248,17 @@ def _last(v: dict, slug: str, root: str) -> tuple:
     return rec, bool(rec) and (rec.get("head") != head or bool(v.get("uncommitted_files")))
 
 
+def _held(v: dict, slug: str, root: str) -> list:
+    """The reviews that block this change, whoever made them (``review.blocks_of``)."""
+    if v["kind"] == "pr":
+        return [] if v.get("error") else review.held_by_pr(root, v)
+    if not v.get("current"):
+        return []
+    commit = "" if v.get("uncommitted_files") else review.commit_of(
+        {"slug": slug, "head": v.get("head_oid"), "target": {"kind": "branch", "base": v.get("base")}})
+    return review.blocks_of(review.diff_sha(review.worktree_diff(Repo(root, budget=20))[0]), commit)
+
+
 def _review(v: dict, pr: Optional[dict], slug: str, root: str) -> tuple:
     """(the stored review to show or None, whether it stops a merge). ``pr``: the branch as its pull request, when that
     has exactly what is here; its own review comes first."""
@@ -256,6 +268,9 @@ def _review(v: dict, pr: Optional[dict], slug: str, root: str) -> tuple:
             mine, old = _stored(v, slug, root)
             if mine and (not rec or old is False):
                 rec, stale = mine, old
+        held = _held(v, slug, root)
+        if held and not (rec and stale is False and any(review.identity(rec) == review.identity(h) for h in held)):
+            rec, stale = held[-1], False  # another reviewer's, or of another commit with this same diff: it holds
         if not rec:
             return None, False
         rec = dict(rec, findings=[f for f in rec.get("findings") or [] if isinstance(f, dict)])
@@ -294,7 +309,7 @@ def _waits(v: dict, blocks: bool, note: str, unpushed: str) -> list:
         out += board.holds(v)
     if unpushed:
         out.append(("unpushed", unpushed))
-    if blocks and pipeline.level() != "off":
+    if blocks:  # the only one that does not stop a merge: the person may merge over it
         out.append(("review", board.REVIEW_BLOCKS))
     return [{"kind": kind, "text": _said(text, panel_api.MAX_TEXT)} for kind, text in out]
 
@@ -513,6 +528,8 @@ def _settings() -> dict:
     return {"auto_review": {"value": pipeline.level(), "choices": list(pipeline.LEVELS)},
             "max_bounces": {"value": pipeline.wanted_bounces(), "used": pipeline.max_bounces(), "min": 1,
                             "max": pipeline.MOST_BOUNCES, "hermes": bound if bound < pipeline.MOST_BOUNCES else None},
+            "review_minutes": {"value": review.minutes_now(), "chosen": pipeline.review_minutes(),
+                               "max": pipeline.MOST_MINUTES},
             "reviewer": dict(who, name=_said(who["name"]) if who["name"] else None,
                              notes=[_said(n, MAX_WORDS) for n in who["notes"]], provider=_said(who["provider"]),
                              model=_said(who["model"]), pick=review.picking()),
@@ -522,6 +539,14 @@ def _settings() -> dict:
                                          "age": _age(last.get("at")), "sent": bool(last.get("sent")),
                                          "why_not": None if last.get("sent") else _said(last.get("why_not"), 160)}},
             "can_save": callable(getattr(board._CTX, "set_config", None))}
+
+
+def _commands(sid: str) -> dict:
+    """The day's commands of the chat Hermes authorized this window for, and of no other."""
+    with running.called_by(window=True):
+        who = running.caller(where.keys_of(sid))
+    return {"commands": panel_api.read_commands(os.path.join(grants.store_dir(), running.RUNNING_DIR),
+                                                mine=lambda record: running.mine(record, who))}
 
 
 # ─── The call ────────────────────────────────────────────────────────────────
@@ -625,11 +650,13 @@ def _answer(key: tuple, work: Callable[[Callable[[], None]], dict], keep: float,
 def read(params: Any, sid: str) -> dict:
     params = params if isinstance(params, dict) else {}
     what, cwd, repo, change = params.get("what"), params.get("cwd"), None, None
-    if what == "settings":  # answered in the call: small local files, no repository, and never the value before a change
+    if what in ("settings", "commands", "offer"):
+        # Answered in the call: small local files, no repository, and never the value before a change.
         try:
-            return dict({"what": what, "problem": None, "age": 0}, **_settings())
+            return dict({"what": what, "problem": None, "age": 0}, **(
+                _settings() if what == "settings" else {"ask": offer.pending()} if what == "offer" else _commands(sid)))
         except Exception as e:
-            logger.warning("foreman: cannot read the settings", exc_info=True)
+            logger.warning("foreman: cannot read the %s", what, exc_info=True)
             return {"problem": _failed(e)}
     if not isinstance(what, str) or what not in WHAT:
         raise act.Refused("Foreman does not know that question. Update Foreman.")

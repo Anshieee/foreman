@@ -110,8 +110,10 @@ class TuiCase(base.OpenCodeCase):
         # The TUI started in the project, as a person starts it: in the directory as the system itself spells it.
         # (Windows CI hands out its temporary folder by its short name, `RUNNER~1`; the board compares spellings,
         # so a process started under that name lists one repository twice: a known issue of the core.)
+        env = dict(os.environ, HOME=home, USERPROFILE=home, **env)
+        env.pop("FOREMAN_PYTHON", None)
         r = subprocess.run(base.RUNTIME + [os.path.join(TESTS, "opencode_tui.mjs"), self.root, scenario, *extra],
-                           capture_output=True, env=dict(os.environ, HOME=home, USERPROFILE=home, **env),
+                           capture_output=True, env=env,
                            cwd=os.path.realpath(self.root), timeout=180)
         self.assertEqual(r.returncode, 0, r.stderr.decode())
         return json.loads(r.stdout.decode())
@@ -229,10 +231,14 @@ class Writes(TuiCase):
         for name in ("dismissed", "cancelled"):
             self.assertEqual(kinds(out[name]), ["select", "alert"], name)
             self.assertIn("PR #7 was not merged", alerts(out[name])[0])
+        first, then = [s for s in out["reviewed"] if s[0] == "select"]
+        self.assertIn("No review of this change is stored.", first[1])
+        self.assertEqual([o["value"] for o in first[2]], ["merge", "review", "cancel"])
+        self.assertIn("Review of this commit: PASS.", then[1])
         select = out["merged"][0]
         self.assertEqual(select[0], "select")
         self.assertIn("Merge PR #7 of acme/widgets", select[1])
-        self.assertEqual([o["value"] for o in select[2]], ["merge", "cancel"])
+        self.assertEqual([o["value"] for o in select[2]], ["merge", "cancel"])  # reviewed: nothing to suggest
         self.assertIn("merged PR #7 (squash) in acme/widgets", alerts(out["merged"])[0])
         self.assertEqual(self.writes(), [MERGE])                    # exactly one gh write, pinned to the commit
         reviews = [c for c in self.calls() if c[0] == "review"]

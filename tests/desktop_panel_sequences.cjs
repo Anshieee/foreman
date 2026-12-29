@@ -429,6 +429,65 @@ async function confirmsAMerge() {
   m.unmount()
 }
 
+// What the card says of the stored review, the answers it has for each case, and a review's result that goes on from there.
+async function goesOnWithoutTheReviewer() {
+  reset()
+  await sleep(1600) // past the repeat window
+  const head = 'c'.repeat(40)
+  const base = { number: 7, repo: 'acme/app', title: 'T', head, base: 'main', method: 'squash', ci: 'CI passing', closes: [], notes: ['only an older Desktop reads this'], unreviewed: '' }
+  const of = review => ({ id: 'abcdef012371', command: '/foreman merge 7', sessions: ['key', 'chat-1'], state: 'confirm', elapsed: 4, headline: '', read: false,
+    card: Object.assign({}, base, { review: Object.assign({ line: 'No second model has reviewed this change.', notes: [], findings: [], can: true, first: false }, review) }) })
+  let commands = [of({ state: 'none' })]
+  const m = mount(() => Promise.resolve(Object.assign(snap([]), { commands })))
+  const again = async () => { m.env.emit('plugin.foreman.pipeline.updated'); await sleep(80) }
+  const words = () => [...m.paneEl.querySelectorAll('.fm-confirm .fm-actions button')].map(b => b.textContent)
+  const last = () => JSON.parse(kinds('did').slice(-1)[0] || '{}')
+  await sleep(80)
+  check('card: with no review, the usual answers and a review apart', JSON.stringify(words()) === JSON.stringify(['Confirm merge #7', 'Review first', 'Cancel']) &&
+    m.text().includes('No second model has reviewed this change.') && !m.text().includes('only an older'), m.text())
+  commands = [of({ state: 'none', first: true })]
+  await again()
+  check('card: where reviews are wanted, the review is the suggestion', JSON.stringify(words()) === JSON.stringify(['Review first', 'Merge without review', 'Cancel']), words().join())
+  m.buttons('Review first')[0].click()
+  await sleep(30)
+  check('card: review first, of this card', last().action === 'review_first' && last().id === 'abcdef012371' && last().number === 7, JSON.stringify(last()))
+  commands = [of({ state: 'passed', line: 'Second-model review of this commit: PASS.', can: false })]
+  await again()
+  check('card: a review that passed is said, and offers no other', JSON.stringify(words()) === JSON.stringify(['Confirm merge #7', 'Cancel']) && m.text().includes('PASS'), m.text())
+  const finding = { severity: 'BLOCKING', file: 'a.py', line: 2, title: 'Loosened', why: 'it asserts <b>less</b>', quote: 'assert x', fix: 'put it back' }
+  commands = [of({ state: 'unread', line: 'Foreman could not read whether', can: false })]
+  await again()
+  check('card: not known is not none', JSON.stringify(words()) === JSON.stringify(['Merge without review', 'Cancel']) && m.text().includes('could not read whether'), words().join())
+  commands = [of({ state: 'blocked', line: 'L', can: false, findings: [finding], all: false })]
+  await again()
+  check('card: what it cannot show whole it does not offer to merge over', JSON.stringify(words()) === JSON.stringify(['Send back', 'Cancel']) && m.text().includes('/foreman review 7'), m.text())
+  commands = [of({ state: 'blocked', line: 'The second-model review blocks this change', can: false, findings: [finding], all: true })]
+  await again()
+  check('card: a block shows what was found', ['a.py:2', 'Loosened', 'it asserts <b>less</b>', 'assert x', 'put it back'].every(t => m.text().includes(t)), m.text())
+  check('card: and its answers', JSON.stringify(words()) === JSON.stringify(['Send back', 'Merge anyway', 'Cancel']), words().join())
+  m.buttons('Merge anyway')[0].click()
+  m.buttons('Merge anyway')[0].click()
+  await sleep(30)
+  check('card: merge anyway is its own answer, once', last().action === 'anyway' && last().id === 'abcdef012371' && kinds('did').filter(t => t.includes('"anyway"')).length === 1, kinds('did').join())
+  S.preview.read = p => (p.what === 'rejection' ? { what: p.what, problem: null, head, digest: 'd'.repeat(64), before: 'THE COMMENT', after: '', note_heading: '' }
+    : { what: p.what, problem: null, allows: [], changes: [], number: 7, branch: 'b', title: 'T', verdict: 'CLEAN', head, reasons: [], waits: [], slug: 'acme/app', path: '/w/app' })
+  m.buttons('Send back')[0].click()
+  await sleep(150)
+  check('card: send back shows the comment, and posts nothing by itself', m.text().includes('THE COMMENT') && !kinds('did').some(t => t.includes('"reject"')), m.text())
+  m.buttons('‹ Back')[0].click()
+  await sleep(50)
+  const then = { number: 7, repo: 'acme/app', path: '/w/app', head, blocked: false }
+  commands = [{ id: 'abcdef012372', command: '/foreman review 7', sessions: ['key', 'chat-1'], state: 'done', elapsed: 60, headline: 'Foreman review: PASS', output: 'Foreman review: PASS', read: false, then }]
+  await again()
+  const go = () => [...m.paneEl.querySelectorAll('[aria-label="Go on with pull request 7"] button')]
+  check('result: goes on without typing', JSON.stringify(go().map(b => b.textContent)) === JSON.stringify(['Merge #7', 'Send back']), m.text())
+  go()[0].click()
+  await sleep(30)
+  check('result: its merge is the ordinary one', last().action === 'merge' && last().number === 7 && last().repo === '/w/app', JSON.stringify(last()))
+  delete S.preview.read
+  m.unmount()
+}
+
 // What a click tells the person: a refusal is said, no answer is never "nothing happened", and a result opens by itself.
 async function sayHowAnActionWent() {
   reset()
@@ -723,12 +782,15 @@ async function readsAndWalks() {
   const did = JSON.parse(kinds('did')[0] || '{}')
   check('change: merge is the same action, in the folder that is open', did.action === 'merge' && did.number === 7 && did.repo === '/w/app', JSON.stringify(did))
   for (const [name, no] of [['blocked', { verdict: 'BLOCKED' }], ['a draft', { draft: true }], ['conflicts', { mergeable: 'CONFLICTING' }], ['merged', { state: 'MERGED' }],
-    ['not pushed', { waits: [{ kind: 'unpushed', text: 'x' }] }], ['the review blocks', { waits: [{ kind: 'review', text: 'x' }] }],['no verdict', { verdict: null, problem: 'gh did not answer' }]]) {
+    ['not pushed', { waits: [{ kind: 'unpushed', text: 'x' }] }], ['no verdict', { verdict: null, problem: 'gh did not answer' }]]) {
     answers.change = Object.assign({}, change, no)
     await again()
     check(`change: no merge when ${name}`, m.buttons('Merge #7').length === 0, m.text())
   }
   const lastDid = () => JSON.parse(kinds('did').slice(-1)[0] || '{}')
+  answers.change = Object.assign({}, change, { waits: [{ kind: 'review', text: 'the review found' }] })
+  await again()
+  check('change: a review that blocks is said, and its merge asks', m.buttons('Merge #7').length === 1 && m.text().includes('The review found'), m.text())
   answers.change = Object.assign({}, change, { waits: [{ kind: 'unpushed', text: 'x' }], review: null })
   await again()
   m.buttons('Review')[0].click()
@@ -984,14 +1046,14 @@ async function settingsBadgesAndNotices() {
   const press = label => [...page.querySelectorAll('button')].find(b => (b.getAttribute('aria-label') || b.textContent) === label)
   const lastDid = () => JSON.parse(kinds('did').slice(-1)[0] || '{}')
   check('settings: as they are, as text', page.textContent.includes('<b>big</b>') && page.textContent.includes('the same model that writes') && page.textContent.includes('Hermes stops at 2') &&
-    press('Before a merge').getAttribute('aria-pressed') === 'true', page.textContent)
-  press('Before a merge').click()
+    press('Suggest before a merge').getAttribute('aria-pressed') === 'true' && page.textContent.includes('suggests to review it first') && page.textContent.includes('A merge never waits for a model'), page.textContent)
+  press('Suggest before a merge').click()
   await sleep(50)
   check('settings: the one it has is not set again', kinds('did').length === 0)
   press('Every turn').click()
   await sleep(50)
   check('settings: one key and its value', lastDid().action === 'set' && lastDid().key === 'auto_review' && lastDid().value === 'finish', JSON.stringify(lastDid()))
-  check('settings: one change at a time', press('By hand').getAttribute('aria-disabled') === 'true' && !press('One more').disabled)
+  check('settings: one change at a time', press('When I ask').getAttribute('aria-disabled') === 'true' && !press('One more').disabled)
   const before = kinds('did').length
   press('One more').click()
   await sleep(50)
@@ -1038,6 +1100,16 @@ async function settingsBadgesAndNotices() {
   await again()
   const phone = page.querySelector('input[aria-label="Notify me on my phone"]')
   check('settings: no phone notice without a place', phone.disabled && !press('Send a test') && page.textContent.includes('First say where'), page.textContent)
+  check('minutes: nothing to choose with a Foreman from before', !press('10 minutes') && !page.textContent.includes('Minutes for the reviewer'), page.textContent)
+  answer = Object.assign({}, settings, { review_minutes: { value: 7, chosen: 0, max: 30 } })
+  await again()
+  check('minutes: what counts now, also when it is none of the offered', page.textContent.includes('Now: 7 minutes, from Hermes’s own limit') && press('Hermes’s limit').getAttribute('aria-pressed') === 'true' && press('10 minutes').getAttribute('aria-pressed') === 'false', page.textContent)
+  press('10 minutes').click()
+  await sleep(50)
+  check('minutes: one key and its value', lastDid().key === 'review_minutes' && lastDid().value === 10, JSON.stringify(lastDid()))
+  answer = Object.assign({}, settings, { review_minutes: { value: 10, chosen: 10, max: 30 } })
+  await again()
+  check('minutes: shows what was saved', press('10 minutes').getAttribute('aria-pressed') === 'true' && page.textContent.includes('Now: 10 minutes.'), page.textContent)
   answer = Object.assign({}, settings, { can_save: false, notify: { on: true, destination: 'telegram', valid: true, last: { sent: false, why_not: 'no route', age: 60 } } })
   await again()
   check('settings: a Hermes that cannot save says so', press('Every turn').disabled && press('Send a test') && page.textContent.includes('not sent (no route), 1m ago'), page.textContent)
@@ -1098,6 +1170,101 @@ async function settingsBadgesAndNotices() {
   delete S.preview.read
   delete S.preview.where
   m.unmount()
+}
+
+// The commands are asked for chat by chat, for those on screen, and each is drawn only where it belongs.
+async function commandsOfEachChat() {
+  reset()
+  const standIn = S.preview.commands
+  const says = commands => ({ what: 'commands', problem: null, age: 0, commands })
+  const done = (id, command) => ({ id, command, sessions: ['key'], state: 'done', elapsed: 1, headline: `${command} ended`, output: 'x', read: false })
+  const card = { number: 7, repo: 'acme/app', title: 'x', head: 'c'.repeat(40), base: 'main', method: 'squash', ci: 'CI passing', closes: [], notes: [], unreviewed: '', late: 'Foreman could not check <b>it</b>' }
+  const waits = (id, sid) => ({ id, command: `/foreman merge 7 of ${sid}`, sessions: ['key'], state: 'confirm', elapsed: 1, headline: '', read: false, card })
+  let of = { 'chat-1': [done('aaaaaaaaaaa1', '/foreman one')], 'chat-2': [done('aaaaaaaaaaa2', '/foreman two')], 'chat-3': [done('aaaaaaaaaaa3', '/foreman three')] }
+  let asked = []
+  S.preview.commands = sid => { asked.push(sid); return Promise.resolve(says(of[sid] || [])) }
+  const ready = item(6, { stage: 'ready', stages: [station('gate', 'pass'), station('review', 'pass')] })
+  const m = mount(() => Promise.resolve(snap([ready])))
+  const strip = m.env.contributions.find(c => c.area === 'composer.top')
+  const el = w.document.createElement('div')
+  w.document.body.append(el)
+  const root = createRoot(el, { onUncaughtError: e => uncaught.push(String(e && e.message)) })
+  root.render(M.react.createElement(S.ComposerSession.Provider, { value: { sessionId: 'chat-2', storedSessionId: null } }, strip.render()))
+  const again = async () => { m.env.emit('plugin.foreman.pipeline.updated'); await sleep(100) }
+  const tab = async name => { [...m.paneEl.querySelectorAll('[role=tab]')].find(b => b.textContent.startsWith(name)).click(); await sleep(50) }
+  await sleep(150)
+  check('chats: only those on screen are asked about', asked.includes('chat-1') && asked.includes('chat-2') && !asked.includes('chat-3'), asked.join())
+  check('chats: a strip has its own', el.textContent.includes('/foreman two') && !el.textContent.includes('/foreman one'), el.textContent)
+  check('chats: the chip counts both', m.chipEl.textContent.includes('2 to read'), m.chipEl.textContent)
+  check('chats: For you has both, and every change', m.text().includes('/foreman one') && m.text().includes('/foreman two') && m.text().includes('Change 6'), m.text())
+  await tab('Activity')
+  check('activity: the open chat\'s only', m.text().includes('/foreman one') && !m.text().includes('/foreman two'), m.text())
+  // An answer about the last chat that comes once another one is open.
+  let late = null
+  S.preview.commands = sid => (sid === 'chat-1' ? new Promise(resolve => { late = () => resolve(says([done('aaaaaaaaaaa4', '/foreman late')])) }) : Promise.resolve(says(of[sid] || [])))
+  await again()
+  host.state.focusedSessionId.set('chat-3')
+  check('another chat: what the last one asked goes at once', !JSON.stringify(m.store.get().runs).includes('/foreman one'))
+  await sleep(100)
+  late()
+  await sleep(100)
+  check('another chat: a late answer of the last one is not drawn', m.text().includes('/foreman three') && !m.text().includes('/foreman late') && !m.chipEl.textContent.includes('3 to read'), m.text())
+  await tab('For you')
+  check('another chat: in no view', !m.text().includes('/foreman late'), m.text())
+  // No answer now is not "no commands"; no answer ever is said.
+  S.preview.commands = () => Promise.reject(new Error('gone'))
+  await again()
+  check('no answer: the last one stays', m.text().includes('/foreman three') && el.textContent.includes('/foreman two'), m.text())
+  host.state.focusedSessionId.set('chat-4')
+  await sleep(100)
+  await tab('Activity')
+  check('no answer: said where there was none before', m.text().includes('did not answer about this chat’s commands'), m.text())
+  // A card says what its question said, and its buttons answer for the chat it was answered for.
+  of = { 'chat-1': [waits('bbbbbbbbbbb1', 'chat-1')], 'chat-2': [] }
+  S.preview.commands = sid => Promise.resolve(says(of[sid] || []))
+  m.env.ctx.storage.set('notices', true)
+  S.preview.noticed.length = 0
+  host.state.focusedSessionId.set('chat-1')
+  await tab('For you')
+  await again()
+  check('card: what could not be checked, as text', m.text().includes('Foreman could not check <b>it</b>'), m.text())
+  m.buttons('Confirm merge #7')[0].click()
+  await sleep(30)
+  check('card: answered in its chat', JSON.parse(kinds('did').slice(-1)[0] || '{}').session_id === 'chat-1', JSON.stringify(kinds('did')))
+  check('notices: opening a chat where something waits is not news', S.preview.noticed.length === 0, JSON.stringify(S.preview.noticed))
+  of['chat-2'] = [waits('bbbbbbbbbbb2', 'chat-2')]
+  await again()
+  check('notices: what a chat on screen begins to wait for is', S.preview.noticed.length === 1, JSON.stringify(S.preview.noticed))
+  S.preview.commands = () => Promise.reject(new Error('gone'))
+  await again()
+  S.preview.commands = sid => Promise.resolve(says(of[sid] || []))
+  await again()
+  check('notices: said once', S.preview.noticed.length === 1, JSON.stringify(S.preview.noticed))
+  root.unmount()
+  await sleep(50)
+  asked = []
+  S.preview.commands = sid => { asked.push(sid); return Promise.resolve(says([])) }
+  await again()
+  check('chats: one whose strip left the screen is not asked about', asked.includes('chat-1') && !asked.includes('chat-2'), asked.join())
+  await tab('Activity')
+  check('activity: empty says whose it is', m.text().includes('today in this chat') && m.text().includes('Another chat’s is in that chat'), m.text())
+  await tab('For you')
+  m.unmount()
+  el.remove()
+  // An older desktop, with no way to ask.
+  const request = host.request
+  delete host.request
+  const old = mount(() => Promise.resolve(snap([ready])))
+  await sleep(100)
+  check('older desktop: the changes are there', old.text().includes('Change 6'), old.text())
+  ;[...old.paneEl.querySelectorAll('[role=tab]')].find(b => b.textContent.startsWith('Activity')).click()
+  await sleep(50)
+  check('older desktop: says where the results are', old.text().includes('type /foreman result there'), old.text())
+  ;[...old.paneEl.querySelectorAll('[role=tab]')].find(b => b.textContent.startsWith('For you')).click()
+  await sleep(30)
+  old.unmount()
+  host.request = request
+  S.preview.commands = standIn
 }
 
 // The panel comes forward by itself once, the first time it is on, and never again.
@@ -1292,6 +1459,68 @@ async function saysThatNothingWaits() {
   m.unmount()
 }
 
+// The question a new person gets once: two buttons, the setting's own path, and what could not be saved is said.
+async function offersTheReviewOnce() {
+  reset()
+  await sleep(1600)
+  S.preview.where = () => inApp()
+  let answer = { what: 'offer', problem: null, ask: true }
+  S.preview.read = p => (p.what === 'offer' ? answer : { what: p.what, problem: null, allows: [], changes: [], put_off: [] })
+  const said = (id, headline) => Object.assign(boxed([]), { commands: [{ id, command: 'Setting: x', sessions: ['key', 'chat-1'], state: 'done', elapsed: 0, headline, output: headline, read: true }] })
+  let snapshot = boxed([])
+  const m = mount(() => Promise.resolve(snapshot))
+  const again = async () => { m.env.emit('plugin.foreman.pipeline.updated'); await sleep(200) }
+  const sets = () => kinds('did').map(JSON.parse).filter(p => p.action === 'set')
+  await sleep(300)
+  check('offer: says what it does, what it sends and that it waits for nothing', ['Do you want a second model', 'sends the change’s diff', 'uses its quota', 'a merge never waits', 'stays off if you do not answer', 'Settings'].every(t => m.text().includes(t)), m.text())
+  check('offer: is not a decision that waits', !/\d/.test(m.chipEl.textContent), m.chipEl.textContent)
+  S.preview.act = () => ({ id: 'abcdef0999aa' })
+  m.buttons('Turn it on')[0].click()
+  await sleep(50)
+  m.buttons('Leave it off')[0].click()
+  await sleep(50)
+  check('offer: one answer, one setting', sets().length === 1 && sets()[0].key === 'auto_review' && sets()[0].value === 'merge', JSON.stringify(sets()))
+  snapshot = said('abcdef0999aa', 'Foreman: cannot save it: PermissionError: managed.')
+  await again()
+  check('offer: what was not saved is said, and it can be answered again', m.text().includes('cannot save it') && m.buttons('Turn it on').length === 1, m.text())
+  await sleep(1600)
+  S.preview.act = () => ({ id: 'abcdef0999bb' })
+  m.buttons('Turn it on')[0].click()
+  await sleep(50)
+  answer = { what: 'offer', problem: null, ask: false }
+  snapshot = said('abcdef0999bb', 'Foreman: automatic review is now `merge`: x.')
+  await again()
+  check('offer: then who reviews', m.text().includes('review is on') && !m.buttons('Turn it on').length, m.text())
+  m.buttons('Choose the reviewer')[0].click()
+  await sleep(50)
+  check('offer: in the settings page, and the card is gone', kinds('action').some(t => t.startsWith('navigate /settings')) && !m.text().includes('review is on'), JSON.stringify(kinds('action')))
+  m.unmount()
+
+  answer = { what: 'offer', problem: null, ask: true }
+  snapshot = boxed([])
+  await sleep(1600)
+  const off = mount(() => Promise.resolve(snapshot))
+  await sleep(300)
+  S.preview.act = () => ({ id: 'abcdef0999cc' })
+  off.buttons('Leave it off')[0].click()
+  await sleep(50)
+  answer = { what: 'offer', problem: null, ask: false }
+  snapshot = said('abcdef0999cc', 'Foreman: automatic review is now `off`: x.')
+  off.env.emit('plugin.foreman.pipeline.updated')
+  await sleep(200)
+  check('offer: off is an answer too', sets().slice(-1)[0].value === 'off' && !off.text().includes('second model to review changes'), off.text())
+  off.unmount()
+
+  S.preview.read = p => (p.what === 'offer' ? { refused: 'Foreman does not know that question.' } : { what: p.what, problem: null, allows: [], changes: [], put_off: [] })
+  const older = mount(() => Promise.resolve(boxed([])))
+  await sleep(300)
+  check('offer: an older Foreman asks nothing', !older.text().includes('Do you want a second model'), older.text())
+  older.unmount()
+  delete S.preview.act
+  delete S.preview.read
+  delete S.preview.where
+}
+
 // GitHub is asked when the pane comes on screen, at Refresh and when a turn ends with it on screen; never by a poll.
 async function asksGitHubOnlyWhenLookedAt() {
   reset()
@@ -1308,10 +1537,10 @@ async function asksGitHubOnlyWhenLookedAt() {
   check('look: a hidden pane asks nothing', asked.length === 0, JSON.stringify(asked))
   S.preview.paneVisible.set(true)
   await sleep(150)
-  check('look: once when it is shown', looked() === 1 && asked.every(p => p.what === 'waiting'), JSON.stringify(asked))
+  check('look: once when it is shown', looked() === 1 && asked.filter(p => p.what === 'offer' && !p.look).length === 1 && asked.filter(p => p.what !== 'offer').every(p => p.what === 'waiting'), JSON.stringify(asked))
   asked = []
   for (let i = 0; i < 3; i++) { m.env.emit('plugin.foreman.pipeline.updated'); await sleep(80) }
-  check('look: a change of Foreman\'s own is read without GitHub', asked.length > 0 && looked() === 0, JSON.stringify(asked))
+  check('look: a change of Foreman\'s own is read without GitHub', asked.some(p => p.what === 'waiting') && looked() === 0, JSON.stringify(asked))
   asked = []
   await turn()
   check('look: again when a turn ends', looked() === 1, JSON.stringify(asked))
@@ -1430,8 +1659,8 @@ async function readsForemansOwnAnswers() {
 }
 
 ;(async () => {
-  for (const run of [restFailsAfterSuccess, goneAfterTwoOffs, countsWhatWaitsForAnOk, drawsWhatForemanDecides, saysThatNothingWaits, asksGitHubOnlyWhenLookedAt, noticesOnlyWhatIsNew, readsForemansOwnAnswers, navigationWhileRefreshing, doubleSubmit, disposeAndRegisterAgain,
-    chipBringsThePaneForward, renderErrorStaysInside, failedReviewWithoutBounce, stripShowsTheChatsCommand, comesForwardOnce, asksWhichRepository, saysWhereForemanActs, confirmsAMerge, sayHowAnActionWent, readsAndWalks, settingsBadgesAndNotices]) {
+  for (const run of [restFailsAfterSuccess, goneAfterTwoOffs, countsWhatWaitsForAnOk, drawsWhatForemanDecides, saysThatNothingWaits, asksGitHubOnlyWhenLookedAt, offersTheReviewOnce, noticesOnlyWhatIsNew, readsForemansOwnAnswers, navigationWhileRefreshing, doubleSubmit, disposeAndRegisterAgain,
+    chipBringsThePaneForward, renderErrorStaysInside, failedReviewWithoutBounce, stripShowsTheChatsCommand, commandsOfEachChat, comesForwardOnce, asksWhichRepository, saysWhereForemanActs, confirmsAMerge, goesOnWithoutTheReviewer, sayHowAnActionWent, readsAndWalks, settingsBadgesAndNotices]) {
     try {
       await run()
     } catch (err) {

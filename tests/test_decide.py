@@ -562,6 +562,7 @@ class OnThePhone(BoardCase):
         from test_board import pr_view
         self.gh.add(["pr", "view", "7"], dict(pr_view(7, closes=(3,)), statusCheckRollup=list(checks)))
         self.gh.add(["pr", "diff", "7"], clean_diff())
+        self.gh.add(["api", "repos/acme/widgets/rules/branches/main"], [])
         board.bind(Seen(choice="merge"))
         out = commands.handle_slash(text, session_key=KEYS[0], platform="local")
         return board._CTX.asked[0][0] if board._CTX.asked else out
@@ -571,7 +572,8 @@ class OnThePhone(BoardCase):
 
     def test_the_short_question_and_the_same_merge(self):
         self.assertEqual(self.question("mobile", checks=[self.PASSING]),
-                         "Merge PR #7 of acme/widgets (fffffff, squash) into main?\nChange things\nCloses: #3\nIts branch on GitHub is deleted (a fork's stays).")
+                         "Merge PR #7 of acme/widgets (fffffff, squash) into main?\nChange things\n"
+                         "No second model has reviewed this change.\nCloses: #3\nIts branch on GitHub is deleted (a fork's stays).")
         self.assertEqual([a["command"] for _n, a in board._CTX.dispatched],
                          ["gh pr merge 7 --repo github.com/acme/widgets --squash --delete-branch --match-head-commit " + OID])
         self.assertTrue(self.question("mobile", checks=[self.FAILING]).startswith("WARNING: CI failing (1 of 1)."))

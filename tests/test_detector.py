@@ -1079,7 +1079,8 @@ class BreaksInsideALine(GitRepoCase):
             with self.subTest(sep=repr(sep)):
                 for path, (text, _rule) in self.SAME_LINE.items():
                     self.write(path, text.format(sep=sep))
-                want = sorted((rule, path) for path, (_text, rule) in self.SAME_LINE.items())
+                want = sorted((rule, path) for path, (_text, rule) in self.SAME_LINE.items()
+                              if sep == "\r" or not path.endswith(".py"))  # the only one Python ends a line at
                 self.assertEqual(self.scan(), want)  # untracked
                 self.git("add", "-A")
                 self.assertEqual(self.scan(), want)  # staged
@@ -1090,6 +1091,36 @@ class BreaksInsideALine(GitRepoCase):
                 report = detector.scan_range(detector.Repo(self.root), base)
                 self.assertIn(("secret-history", "config.yml"), [(f.rule, f.file) for f in report.blockers])
                 self.git("reset", "-q", "--hard", base)
+
+    def test_a_marker_after_a_character_that_ends_no_line_in_python_is_not_code(self):
+        from foreman import gate
+        self.write("README.md", "x\n")
+        self.commit("base")
+        for sep in INLINE_BREAKS:
+            text = 'HELP = "Use it like this:' + sep + SKIP.strip() + '"\n'
+            broken = sep == "\r"  # a lone "\r" ends the line, even inside a string
+            with self.subTest(sep=repr(sep)):
+                self.write("app.py", text)
+                want = [("test-skipped", "app.py")] if broken else []
+                self.assertEqual(self.scan(), want)  # untracked
+                self.git("add", "-A")
+                self.assertEqual(self.scan(), want)  # staged
+                self.git("reset", "-q")
+                self.assertEqual(bool(gate._new_marker_lines("", text, path="app.py")), broken)
+                self.assertEqual(detector.any_skip_marker(text, "app.py"), broken)
+
+    def test_a_skip_after_a_line_separator_in_javascript_is_found(self):
+        from foreman import gate
+        skip = "it." + "skip('adds', () => {})"
+        self.write("README.md", "x\n")
+        self.commit("base")
+        for sep in ("\r", "\u2028", "\u2029"):
+            with self.subTest(sep=repr(sep)):
+                for path in ("src/add.js", "tests/add.test.ts"):
+                    self.write(path, "// note" + sep + skip + "\n")
+                    self.assertEqual([l for l, _next in gate._new_marker_lines("", "// note" + sep + skip, path=path)],
+                                     [skip])
+                self.assertEqual(self.scan(), [("test-skipped", "src/add.js"), ("test-skipped", "tests/add.test.ts")])
 
     def test_a_write_that_puts_a_skip_after_a_lone_cr_is_refused(self):
         from foreman import gate
@@ -1393,7 +1424,7 @@ class ChildEnvironment(GitRepoCase):
             return mock.Mock(returncode=0, stdout=b"", stderr=b"")
 
         with mock.patch.dict(os.environ, {self.KEY: "x"}), \
-                mock.patch.object(detector.subprocess, "run", side_effect=fake_run):
+                mock.patch.object(detector, "run", side_effect=fake_run):
             detector.Repo(self.root).git("status")
         self.assertNotIn(self.KEY, seen)
         self.assertEqual(seen.get("GIT_TERMINAL_PROMPT"), "0")
@@ -1562,6 +1593,34 @@ class RealRanges(GitRepoCase):
         errors = []  # without the diff's own base, the verdict cannot be a pass
         self.assertEqual(detector.findings_from_diff(diff, errors=errors, blob_text=lambda oid: None, **kw), [])
         self.assertEqual(len(errors), 1)
+
+
+class LocaleTokenizerSettings(unittest.TestCase):
+    def test_settings_that_name_the_secret_word_are_not_secrets(self):
+        self.assertFalse(one('  "pass' + 'word": "Passwort",', "locales/de.json"))
+        self.assertFalse(one('  "pass' + 'word": "contraseña",', "locales/es.json"))
+        self.assertFalse(one('tok' + 'enizer = "bert-base-uncased"', "app/config.py"))
+        self.assertFalse(one('max_tok' + 'ens: 123456789', "app/config.yaml"))
+
+    def test_generated_values_under_the_same_keys_still_count(self):
+        real = "Xk9" + "mQ2vR7pL4"
+        self.assertTrue(one('  "pass' + 'word": "' + real + '",', "locales/de.json"))
+        self.assertTrue(one('tok' + 'enizer = "' + real + '"', "app/config.py"))
+        self.assertTrue(one('max_tok' + 'ens: "' + real + '"', "app/config.yaml"))
+
+    def test_a_password_of_letters_under_a_locale_folder_still_counts(self):
+        letters = "KqzTfWm" + "RbHxYpLdN"
+        self.assertTrue(one("spring.datasource.pass" + "word=" + letters, "services/translations/application.properties"))
+        self.assertTrue(one("pass" + 'word = "' + letters + '"', "services/i18n/settings.py"))
+
+    def test_a_translated_word_outside_a_locale_folder_still_counts(self):
+        self.assertTrue(one('  "pass' + 'word": "Passwort",', "app/de.json"))
+
+    def test_a_translated_word_in_a_config_file_of_a_locale_folder_is_not_a_secret(self):
+        self.assertFalse(one("pass" + "word=Passwort", "i18n/messages_de.properties"))
+
+    def test_a_token_budget_in_a_config_file_is_not_a_secret(self):
+        self.assertFalse(one("max_tok" + "ens = 123456789", "app/config.toml"))
 
 
 if __name__ == "__main__":

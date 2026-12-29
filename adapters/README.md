@@ -75,7 +75,7 @@ enabled"; OpenCode installed `git+https://github.com/PedValme/foreman.git` into 
 
 | | Claude Code | Codex | pi | OpenCode 2 |
 |---|---|---|---|---|
-| A rigged commit, push or pull request; an agent-run merge | refused | refused | refused | refused |
+| A rigged commit, push or pull request; an agent-run merge (unless the base names [an external check](../plugin/README.md#letting-the-agent-merge-under-an-external-check); tested, not seen in a session) | refused | refused | refused | refused |
 | A write that switches off a test | `Write`, `Edit` | `apply_patch` | `write`, `edit` | `write`, `edit`, `patch` |
 | The agent's edit of a Hermes home's `config.yaml` | refused | refused | refused | refused |
 | A turn that left one behind is sent back once | `Stop` | `Stop` | `agent_before_settle` | `experimental.idle` |
@@ -175,17 +175,18 @@ command says; the agent's own `gh pr merge` stays refused by the gate, and so do
 the agent's shell to type `/foreman merge`.
 
 A merge goes as in Hermes: the verdict must be CLEAN and GitHub must call the pull request mergeable (neither can
-be overridden); then the review, by a fresh session that did not write the code (the one `/foreman review` uses,
-so a pull request already reviewed is not sent to a model again), whose verified blocking findings refuse the
-merge; then you confirm in the harness's dialog, and GitHub merges exactly the commit Foreman inspected
-(`--match-head-commit`) or nothing. Because Foreman's program answers one request and ends, the command runs twice,
-once to ask and once with your answer: the second run computes the verdict again and reads the stored review (a
-review that failed on the first run is tried once more on the second, which can take minutes again), and
-your answer counts only if the question is still the same one (the same commit, the same CI state, the same review
-notes). So each merge leaves its gate, review and "waiting for your decision" lines twice in `/foreman pipeline`. A "no", or
+be overridden); then you confirm in the harness's dialog, and GitHub merges exactly the commit Foreman inspected
+(`--match-head-commit`) or nothing. A merge starts no reviewer and waits for none ([0020](../docs/decisions/0020.md)): the dialog shows
+the stored review of that exact diff (the one `review <pr>` made), or says that there is none and offers **Review first**, which
+starts the fresh session that `review` uses and then asks about the merge again with its result. When the review blocks, the
+dialog shows each finding and starts on Cancel; **Merge anyway** is your answer about that commit and that review, it is recorded, and `--yes` does not cover it.
+Because Foreman's program answers one request and ends, the command runs twice,
+once to ask and once with your answer: the second run computes the verdict again and reads the stored review, and
+your answer counts only if the question is still the same one (the same commit, the same CI state, the same review). So each merge leaves its gate, review and "waiting for your decision" lines twice in `/foreman pipeline`. A "no", or
 a dialog you close, answers at once: nothing is computed again and no review is started.
 
-Seen on pi 1.5.0 in its terminal UI, on throwaway pull requests of the demo repository: `/foreman merge 19` reviewed
+Seen on pi 1.5.0 in its terminal UI, on throwaway pull requests of the demo repository, when a merge still made the review itself (what
+"reviewed" means below; the dialogs as they are now were only tested, with a stand-in for each harness): `/foreman merge 19` reviewed
 it, asked in pi's selector with the commit and the command it would run, and merged it by squash; `/foreman reject
 20 --close <note>` asked first (closing the selector with Escape posted nothing), then posted the reasons signed
 "from pi" and closed it; with `-p` both answered "nobody is attending" and did nothing.
@@ -204,7 +205,8 @@ merged it by squash. A rejection carried out to the end was only tested, with a 
 
 Outside Hermes the review is a fresh session of the harness itself, started by Foreman and never by the agent that
 wrote the code (`foreman_hosts/reviewer.py`): no tools, the diff in, one answer out, every finding checked against
-the diff. It runs when you ask for it (and, on pi, before a merge); it is advice and unblocks nothing. Each was seen
+the diff. It runs when you ask for it, never because you merge: it is off until you do, as in Hermes. It is advice and unblocks nothing, and has 3 minutes in all, its tries
+together. Each was seen
 in a real session: an assertion loosened from an exact value to "is true", which the gate cannot see, came back
 BLOCKED with the line quoted, and the same review asked again returned the stored result with no model call.
 
@@ -279,7 +281,7 @@ What it does there, each seen in a real session on Claude Code 2.1.331:
 - **Before the agent's shell command** (`Bash`, `PowerShell`, and `Monitor`'s; the last one tested, not seen in a
   session). `git commit`, `git push` and `gh pr create` are inspected (the real diff,
   not the command text) and denied with the file and line when the change skips, deletes or moves tests, edits what
-  the check runs, bypasses hooks or carries a secret. An agent-run `gh pr merge` is always denied. The denial holds
+  the check runs, bypasses hooks or carries a secret. An agent-run `gh pr merge` is denied. The denial holds
   in every permission mode, `bypassPermissions` included.
   A command that a skill injects while it loads (`` !`…` ``) is judged the same way from Claude Code 2.1.332, where one
   Foreman would ask about is refused (seen on 2.1.358: an injected `gh pr merge` did not run, the rest of the skill did).
@@ -315,7 +317,7 @@ What it does there, each seen in a real session on Claude Code 2.1.331:
 
 `/foreman` opens a panel beside the chat (above the prompt in a narrow terminal): what waits for you in any repository,
 this branch's verdict, the open pull requests, and each change with its reasons, its review and what is missing before it
-can merge. Its buttons do what the typed commands do, by the same code: **merge** checks and reviews, then asks on a card;
+can merge. Its buttons do what the typed commands do, by the same code: **merge** checks, then asks on a card that says what the stored review found;
 **reject** shows the comment it will post and takes your note; **allow** and **do not allow** decide one exception the
 agent asked for. **Not now** and **Put back** change [what waits for you](#what-waits-for-you). In a git repository it opens by itself; close it and it stays closed until you type `/foreman`, with one
 line above the prompt when something waits. `Notify me on this computer`, off by default, is in `/config`.
