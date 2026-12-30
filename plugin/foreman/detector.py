@@ -2319,6 +2319,10 @@ def _shown_as_binary_reread(repo: "Repo", diff: str, *revs: str, errors: Optiona
             # appended to a UTF-16 file as plain ASCII is found by the first, the UTF-16 lines by the second.
             if _published_is_utf16_bom(repo, new, revs):
                 utf16.append((old, new))
+            elif errors is not None and _published_is_over_limit(repo, new, revs) and _utf16_head(repo, new, revs):
+                # Over the bytes one scan reads, under a name that says it is text, so _is_large_binary answered
+                # False for it: nothing decoded it and nothing said so.
+                errors.append("a UTF-16 file shown as binary is too large to read: %s" % printable(new))
             paths.update(both)
         elif _published_is_text(repo, new, revs):
             if _published_is_utf16_bom(repo, new, revs):
@@ -2393,6 +2397,19 @@ def _published_is_utf16_bom(repo: "Repo", path: str, revs: tuple) -> bool:
     return bool(data) and _has_utf16_bom(data[:4])
 
 
+def _published_is_over_limit(repo: "Repo", path: str, revs: tuple) -> bool:
+    """Whether the published side of ``path`` is larger than the bytes one scan rereads as text: the size
+    ``_read_side_bytes`` and ``_published_is_text`` leave a file out at."""
+    if "--cached" not in revs and len(revs) < 2:
+        try:
+            st = os.lstat(os.path.join(repo.root, *path.split("/")))
+        except OSError:
+            return False
+        return stat.S_ISREG(st.st_mode) and st.st_size > _TEXT_REREAD_MAX_BYTES
+    size = repo.try_git("cat-file", "-s", (":0:" if "--cached" in revs else revs[-1] + ":") + path) or "0"
+    return size.isdigit() and int(size) > _TEXT_REREAD_MAX_BYTES
+
+
 def _added_lines(old_text: str, new_text: str) -> list:
     """The lines ``new_text`` adds to ``old_text``: every one a count of the old lines does not already hold, in
     order. No line pairing (difflib, whose time grows with the square of the lines) and no unified header to get
@@ -2401,32 +2418,55 @@ def _added_lines(old_text: str, new_text: str) -> list:
     for line in lines_of(old_text):
         old[line] = old.get(line, 0) + 1
     added = []
-    for line in lines_of(new_text):
+    for number, line in enumerate(lines_of(new_text), 1):
         if old.get(line):
             old[line] -= 1
         else:
-            added.append(line)
+            added.append((number, line))
     return added
 
 
 def _added_hunk(path: str, added: list) -> str:
-    """One hunk that adds ``added`` to ``path``, in the shape the diff parser reads."""
-    if not added:
-        return ""
-    return "+++ b/%s\n@@ -0,0 +1,%d @@\n%s\n" % (path, len(added), "\n".join("+" + l for l in added))
+    """A hunk for each (line number, line) ``added`` adds to ``path``, in the shape the diff parser reads: its own
+    number, so a finding names the line of the file it is really on."""
+    return "".join("+++ b/%s\n@@ -0,0 +%d,1 @@\n+%s\n" % (path, number, line) for number, line in added)
 
 
 def _utf16_head(repo: "Repo", path: str, revs: tuple) -> bool:
-    """Whether the published side of ``path`` starts with a UTF-16 byte-order mark, without reading it whole."""
+    """Whether the start of the published side of ``path`` reads as UTF-16 text: a byte-order mark, an even number of
+    bytes, and no NUL once decoded. A real binary can start with the same two bytes, and one too large to read is
+    only said when it is not one."""
     try:
         if "--cached" not in revs and len(revs) < 2:
             full = os.path.join(repo.root, *path.split("/"))
+            if not stat.S_ISREG(os.lstat(full).st_mode):
+                return False  # a FIFO is never opened
             with open(full, "rb") as fh:
-                return _has_utf16_bom(fh.read(4))
-        spec = (":0:" if "--cached" in revs else revs[-1] + ":") + path
-        return _has_utf16_bom(repo.git("cat-file", "blob", spec, raw=True, counted=False)[:4])
+                head = fh.read(_TEXT_SNIFF_BYTES)
+        else:
+            spec = (":0:" if "--cached" in revs else revs[-1] + ":") + path
+            head = repo.git("cat-file", "blob", spec, raw=True, counted=False)[:_TEXT_SNIFF_BYTES]
     except (OSError, GitError):
         return False
+    head = head[:len(head) - len(head) % 2]
+    if not _has_utf16_bom(head[:4]):
+        return False
+    try:
+        return "\0" not in head.decode("utf-16")
+    except UnicodeDecodeError:
+        return False
+
+
+def _undecodable_utf16(data: bytes) -> bool:
+    """Whether ``data`` is a UTF-16 file with a byte-order mark that does not decode. A real binary can start with
+    the same two bytes and carry a NUL, and that one is left alone."""
+    if not _has_utf16_bom(data[:4]):
+        return False
+    try:
+        data.decode("utf-16")
+    except UnicodeDecodeError:
+        return True
+    return False
 
 
 def _utf16_binary_diff(repo: "Repo", pairs: list, revs: tuple, errors: Optional[list] = None) -> str:
@@ -2449,13 +2489,16 @@ def _utf16_binary_diff(repo: "Repo", pairs: list, revs: tuple, errors: Optional[
     return "\n".join(p for p in parts if p)
 
 
-def _read_blob(repo: "Repo", rev: str, path: str) -> Optional[bytes]:
-    """One version of a file, when it is a blob and within the size one scan reads."""
+def _read_blob(repo: "Repo", rev: str, path: str, errors: Optional[list] = None) -> Optional[bytes]:
+    """One version of a file, when it is a blob and within the size one scan reads. A version that is there and
+    over that size is said in ``errors``: what was not read is not clean."""
     try:
         spec = "%s:%s" % (rev, path)
         if repo.git("cat-file", "-t", spec).strip() != "blob":
             return None
         if int(repo.git("cat-file", "-s", spec).strip() or 0) > _TEXT_REREAD_MAX_BYTES:
+            if errors is not None and _utf16_head(repo, path, (rev, rev)):
+                errors.append("a UTF-16 file in the history is too large to read: %s at %s" % (printable(path), rev[:12]))
             return None
         return repo.git("cat-file", "blob", spec, raw=True, counted=False)
     except (GitError, ValueError):
@@ -2469,9 +2512,13 @@ def _utf16_history_diff(repo: "Repo", paths: Iterable[str], rev_range: str,
     parts = []
     for path in paths:
         for sha in [c for c in repo.git("log", "--format=%H", rev_range, "--", path).split() if c]:
-            new_bytes = _read_blob(repo, sha, path)
-            new_text = _bom_text(new_bytes) if new_bytes else None
+            new_bytes = _read_blob(repo, sha, path, errors)
+            if new_bytes is None:
+                continue  # not there in that commit, or said already
+            new_text = _bom_text(new_bytes)
             if new_text is None:
+                if errors is not None and _undecodable_utf16(new_bytes):
+                    errors.append("a UTF-16 file in the history could not be decoded: %s at %s" % (printable(path), sha[:12]))
                 continue
             old_text = ""
             parent = (repo.try_git("rev-parse", "--verify", "-q", sha + "^") or "").strip()
@@ -2802,12 +2849,16 @@ class Repo:
     def show(self, rev: str, path: str) -> Optional[str]:
         try:
             data = self.git("show", "%s:%s" % (rev, path), raw=True)
+            text = _bom_text(data)  # a UTF-16 text file (issue #188); every other file reads as it always did
+            if text is not None:
+                return text
+            text = data.decode("utf-8", "replace")
+            if self._within is not None and self._within.most is not None:
+                # What git() does for every other reading: a line past LONGEST_LINE is not answered.
+                self._within.took(0, max(map(len, text.split("\n"))))
+            return text.strip()
         except GitError:
             return None
-        text = _bom_text(data)  # a UTF-16 text file (issue #188); every other file reads as it always did
-        if text is not None:
-            return text
-        return data.decode("utf-8", "replace")
 
     def blob(self, oid: str) -> Optional[str]:
         """The content of the blob ``oid`` (full or abbreviated, as a diff's ``index`` line gives it), as stored;
@@ -3296,16 +3347,21 @@ def _untracked_diff(repo: Repo, errors: Optional[list] = None, added: Optional[l
             continue
         if b"\0" in data[:8192] and not _has_utf16_bom(data[:4]):
             continue  # binary
+        # The plain reading stays for every file, a UTF-16 one included: a line another tool appended to it as plain
+        # ASCII is found by that one, its UTF-16 lines by the decoded text added to it (issue #188).
+        lines = lines_of(data.decode("utf-8", "replace"))
         if _has_utf16_bom(data[:4]):
             try:
-                text = data.decode("utf-16")
+                decoded = lines_of(data.decode("utf-16"))
             except UnicodeDecodeError:
+                decoded = []
                 if errors is not None:
-                    errors.append("untracked text file could not be read: %s" % printable(path))
-                continue
-        else:
-            text = data.decode("utf-8", "replace")
-        lines = lines_of(text)
+                    errors.append("untracked UTF-16 file could not be decoded: %s" % printable(path))
+            seen = set(lines)
+            for line in decoded:
+                if line not in seen:
+                    seen.add(line)
+                    lines.append(line)
         if not lines:
             continue
         parts.append("+++ b/%s\n@@ -0,0 +1,%d @@\n%s\n" % (path, len(lines), "\n".join("+" + l for l in lines)))
